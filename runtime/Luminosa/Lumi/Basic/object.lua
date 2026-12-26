@@ -3,27 +3,34 @@
 --
 --  容器 b 方案的库层：**一个逻辑对象 = 一张 Lua 表 + 一个引擎句柄**。
 --
---  【回写路径】批量：每类把可变字段攒进一张**扁平数组**，每池一次
---    `wag.container.write_batch(pool, n, flat)`。
---
---  【为什么不用 FFI】WagLib/harden.lua 已把 ffi/jit 封死（确定性：
---    "ffi 允许脚本直接读写内存 ⇒ 同一项目在不同机器上行为可能不同"）。
---    所以批量回写是"C 读 Lua 数组"，不是"脚本写 C 内存"。
+--  普通表可由宿主直接采集。回调、元表和外部包装器沿用逐行 flat 路径。
 --
 --  【flat 布局】每对象 17 个数，紧挨着：
 --    handle, x, y, vx, vy, rot, sx, sy, z, rgba, frame, blend, motion, visible,
 --    layer, vcolor, tex_alpha
 --
---  【行为不变】回调还是 6 个；④ 表还是那张；写回的还是那 13 个字段。
 -- =============================================================================
 
 local M = {}
+local C = wag.container
+local bridge = rawget(_G, "__wag_object_publish")
+rawset(_G, "__wag_object_publish", nil)
+local default_write_batch = bridge and bridge.write_batch or C.write_batch
+local publish = bridge and bridge.publish
+local bound, flat_exposed = {}, {}
+local same_list = rawequal
+local default_spawn = C.spawn
+local spawn_object = C.spawn_object
 
 M.classes = {}      -- class_id -> type 表
 local pools = {}    -- class_id -> 池 id（一池一类型）
 local lists = {}    -- class_id -> 稠密数组（对象表）
+local single_class
+local default_pairs = pairs
+local getmetatable = getmetatable
 local objs = {}     -- handle -> b（按句柄查找，kill 用）
 local flats = {}    -- class_id -> 扁平数组（复用，不每帧新建）
+local frame_lists = {}
 
 -- flat 每行的字段数（与 primitives.cpp 的 write_batch 一致）
 --   handle, x, y, vx, vy, rot, sx, sy, z, rgba, frame, blend, motion, visible,
@@ -52,8 +59,12 @@ local function pool_for(class)
     if p == nil then
         p = wag.container.new_pool("class:" .. tostring(class))
         pools[class] = p
+        single_class = next(lists) == nil and class or nil
         lists[class] = {}
         flats[class] = {}
+        if bridge and wag.container.new_pool == bridge.new_pool and bridge.bind(p, lists[class]) then
+            bound[class] = lists[class]
+        end
     end
     return p
 end
@@ -63,9 +74,9 @@ function M.register(class, type)
         wag.fail("class 重复注册：" .. tostring(class))
     end
     type = type or {}
-    M.classes[class] = type
     -- R24/R25：引擎只登记"有没有回调"的存在位；函数留在本表里。
-    wag.container.register_class(class, type)
+    if wag.container.register_class(class, type) == false then return end
+    M.classes[class] = type
 end
 
 function M.new(class, params)
@@ -75,37 +86,60 @@ function M.new(class, params)
     end
 
     local b = params or {}
+    local plain = getmetatable(b) == nil
+    local previous
+    if plain then previous = b.handle else previous = rawget(b, "handle") end
+    if previous ~= nil and rawequal(objs[previous], b) then
+        error("对象表仍在使用或等待 del，无法重复创建", 2)
+    end
+    if plain then
+        if b.__dying ~= nil then b.__dying = nil end
+    elseif rawget(b, "__dying") then
+        rawset(b, "__dying", nil)
+    end
     b.class = class
 
     if t.init then
         t.init(b)
     end
 
-    local p = {
-        x = b.x or 0, y = b.y or 0,
-        vx = b.vx or 0, vy = b.vy or 0,
-        rot = b.rot or 0, sx = b.sx or 1, sy = b.sy or 1,
-        rgba = b.rgba or 0xFFFFFFFF,
-        layer = b.layer or 0, z = b.z or 0,
-        frame = b.frame or 0, blend = b.blend or 0, motion = b.motion or 0,
-        vcolor = b.vcolor or 0, tex_alpha = b.tex_alpha or 0,
-        group = b.group or 0,
-        visible = (b.visible ~= false),
-        class = class,
-        img = b.img_id or 0,
-        collides = (b.hit ~= nil),
-    }
-    if b.hit ~= nil then
-        p.hit = b.hit
+    local h
+    if C.spawn == default_spawn and spawn_object ~= nil then
+        local pool = pools[class] or pool_for(class)
+        h = spawn_object(pool, class, b)
+    else
+        local p = {
+            x = b.x or 0, y = b.y or 0,
+            vx = b.vx or 0, vy = b.vy or 0,
+            rot = b.rot or 0, sx = b.sx or 1, sy = b.sy or 1,
+            rgba = b.rgba or 0xFFFFFFFF,
+            layer = b.layer or 0, z = b.z or 0,
+            frame = b.frame or 0, blend = b.blend or 0, motion = b.motion or 0,
+            vcolor = b.vcolor or 0, tex_alpha = b.tex_alpha or 0,
+            group = b.group or 0,
+            visible = (b.visible ~= false),
+            class = class,
+            img = b.img_id or 0,
+            collides = (b.hit ~= nil),
+        }
+        if b.hit ~= nil then
+            p.hit = b.hit
+        end
+
+        h = C.spawn(pool_for(class), p)
     end
-
-    local h = wag.container.spawn(pool_for(class), p)
-    b.handle = h
-    objs[h] = b
-
     local list = lists[class]
-    b.__idx = #list + 1
-    list[#list + 1] = b
+    local n = #list + 1
+    -- init 和 spawn 期间都可能装上元表。
+    if getmetatable(b) == nil then
+        b.handle = h
+        b.__idx = n
+    else
+        rawset(b, "handle", h)
+        rawset(b, "__idx", n)
+    end
+    objs[h] = b
+    list[n] = b
     return b
 end
 
@@ -116,6 +150,7 @@ function M.replace(b, params)
     local h = b.handle
     local t = M.classes[b.class]
     local new_h = wag.container.replace(h, p)
+    if not new_h then return end
 
     -- ④ 浅拷贝旧表，再覆盖参数
     local nb = {}
@@ -126,6 +161,8 @@ function M.replace(b, params)
         nb[k] = v
     end
     nb.handle = new_h
+    nb.__dying = nil
+    if rawget(p, "img") ~= nil then nb.img_id = p.img end
 
     -- 列表里原地替换（遍历顺序不变）
     local list = lists[b.class]
@@ -137,9 +174,7 @@ function M.replace(b, params)
     b.__idx = nil
 
     -- 旧表：声明了 del 的留到帧末 del 派发；否则当场释放
-    if t and t.del then
-        b.__replaced = true
-    else
+    if not (t and t.del) then
         objs[h] = nil
     end
     objs[new_h] = nb
@@ -158,15 +193,36 @@ local function step_class(class, list, dt)
     local frame = t.frame
     local flat = flats[class]
     local n = #list
+    if frame == nil and n > 0 and same_list(bound[class], list) and not flat_exposed[class]
+        and wag.container.write_batch == default_write_batch
+        and publish(pools[class], n) then
+        return
+    end
     local k = 0
     local dead = nil
+
+    local pending
+    if frame then
+        -- kill 会移动末项，旧表也可能被 new 复用。帧初句柄只对应这一代对象。
+        pending = frame_lists[class] or {}
+        frame_lists[class] = pending
+        for i = 1, n do pending[i] = list[i].handle end
+    end
 
     for i = 1, n do
         local b = list[i]
         if frame then
-            frame(b, dt)
+            local h = pending[i]
+            pending[i] = nil
+            b = objs[h]
+            if b and rawget(b, "__idx") then
+                frame(b, dt)
+                b = objs[h]
+            end
         end
-        if b.dead then
+        if frame and (not b or not rawget(b, "__idx")) then
+            -- 回调已删除或替换该对象。
+        elseif b.dead then
             dead = dead or {}
             dead[#dead + 1] = b.handle
         else
@@ -192,8 +248,24 @@ local function step_class(class, list, dt)
         end
     end
 
+    if frame then
+        -- 后面的回调也可能删除或替换已经采样的对象。
+        local live = 0
+        for i = 0, k-1 do
+            local b = objs[flat[i * STRIDE + 1]]
+            if b and rawget(b, "__idx") then
+                if live ~= i then
+                    for j = 1, STRIDE do flat[live * STRIDE + j] = flat[i * STRIDE + j] end
+                end
+                live = live + 1
+            end
+        end
+        k = live
+    end
     if k > 0 then
-        wag.container.write_batch(pools[class], k, flat)
+        local write_batch = wag.container.write_batch
+        if write_batch ~= default_write_batch then flat_exposed[class] = true end
+        write_batch(pools[class], k, flat)
     end
     if dead then
         for i = 1, #dead do
@@ -203,6 +275,16 @@ local function step_class(class, list, dt)
 end
 
 function M.step(dt)
+    -- 单类无需启动 ITERN 根迹。回调若新建了另一类，从原位置继续遍历。
+    local class = single_class
+    if class and pairs == default_pairs then
+        step_class(class, lists[class], dt)
+        if single_class then return end
+        for other, list in next, lists, class do
+            step_class(other, list, dt)
+        end
+        return
+    end
     for class, list in pairs(lists) do
         step_class(class, list, dt)
     end
@@ -217,13 +299,23 @@ end
 
 function M.kill(h)
     local b = objs[h]
-    if b == nil or b.__dying then
-        return
+    if b == nil then return end
+    local t
+    if getmetatable(b) == nil and getmetatable(M.classes) == nil then
+        if not b.__idx or b.__dying then return end
+        t = M.classes[b.class]
+        -- 类型表的 __index 也能重入，必须在查 kill/del 之前设标记。
+        if t and (getmetatable(t) ~= nil or t.kill) then
+            rawset(b, "__dying", true)
+        end
+    else
+        if rawget(b, "__dying") or not rawget(b, "__idx") then return end
+        rawset(b, "__dying", true)
+        t = M.classes[b.class]
     end
-    b.__dying = true
-    local t = M.classes[b.class]
     if t and t.kill then
         t.kill(b)
+        if not rawget(b, "__idx") then return end -- kill 回调已替换旧对象
     end
     -- R24.3：类声明了 del 的，把表留到帧末 del 派发；否则当场释放。
     if not (t and t.del) then
@@ -232,17 +324,18 @@ function M.kill(h)
 
     local list = lists[b.class]
     local i = b.__idx
-    if i ~= nil and i <= #list then
-        local last = list[#list]
+    local n = #list
+    if i ~= nil and i <= n then
+        local last = list[n]
         list[i] = last
         if last ~= nil then
             last.__idx = i
         end
-        list[#list] = nil
+        list[n] = nil
     end
     b.__idx = nil
 
-    wag.container.kill(h)
+    C.kill(h)
 end
 
 function M.count()

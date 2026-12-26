@@ -32,6 +32,9 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <memory>
+#include <vector>
 
 // -----------------------------------------------------------------------------
 // Lua 状态的前向声明
@@ -41,6 +44,7 @@
 // 与真实类型在链接期兼容，而在编译期不需要包含任何 Lua 头。
 // -----------------------------------------------------------------------------
 struct lua_State;
+struct lua_RowSchema;
 
 // -----------------------------------------------------------------------------
 // 引擎实例的前向声明
@@ -50,8 +54,45 @@ struct lua_State;
 // 那是为了不让本头文件把 engine 的头也拖出来。
 // -----------------------------------------------------------------------------
 namespace wag { class engine; }
+namespace wag::time { struct frame_state; }
 
 namespace wag::script {
+
+struct alignas(64) object_row {
+    std::int64_t layer = 0;
+    float x = 0, y = 0, vx = 0, vy = 0, rot = 0, sx = 1, sy = 1;
+    std::uint32_t rgba = 0xffffffffu;
+    float z = 0;
+    std::uint16_t frame = 0;
+    std::uint8_t blend = 0, visible = 1, motion = 0, vcolor = 0, tex_alpha = 0;
+    std::uint64_t handle = 0;
+};
+static_assert(sizeof(object_row) == 64);
+
+struct object_transfer {
+    lua_RowSchema* schema = nullptr;
+    lua_RowSchema* spawn = nullptr;
+    lua_RowSchema* write = nullptr;
+    lua_RowSchema* hit = nullptr;
+    std::vector<int> lists;
+    std::unique_ptr<object_row[]> rows;
+    int capacity = 0;
+    bool active = false;
+};
+
+// The FFI view has a fixed address for the lifetime of this VM.
+struct draw_transfer_view {
+    double* glyph_ptr = nullptr;
+    std::size_t glyph_cap = 0;
+};
+
+struct draw_transfer {
+    draw_transfer_view view;
+    std::unique_ptr<double[]> glyphs;
+    std::unordered_set<void*> live_batches;
+};
+
+enum class hook : std::uint8_t;
 
 // -----------------------------------------------------------------------------
 // state —— 脚本状态
@@ -68,6 +109,9 @@ namespace wag::script {
 // -----------------------------------------------------------------------------
 class state {
 public:
+    draw_transfer& transfers() noexcept { return transfers_; }
+    object_transfer& objects() noexcept { return objects_; }
+    std::unique_ptr<double[]>& batch_buffer() noexcept { return batch_buffer_; }
     state() = default;
     ~state();
 
@@ -97,6 +141,7 @@ public:
     bool create();
     /// Startup policy reused when scripts are reloaded into a new Lua VM.
     void configure_jit(bool enabled) noexcept { jit_enabled_ = enabled; }
+    [[nodiscard]] bool jit_enabled() const noexcept { return jit_enabled_; }
 
  /// 关闭 Lua 状态。
  ///
@@ -127,8 +172,7 @@ public:
  // -------------------------------------------------------------------------
  // 分派器
  //
- // 【它是什么】引擎侧唯一持有的 Lua 引用：库层安装的 dispatch(kind, handle)。
- // 引擎不持有任何**类级/实例级**引用；分派器是唯一的"服务级"引用。
+ // 【它是什么】库层安装的 dispatch(kind, handle)。
  // 【安装顺序】：先 set_dispatcher，再 register_class。
  // -------------------------------------------------------------------------
 
@@ -197,8 +241,15 @@ public:
     [[nodiscard]] const char* last_error_string() const;
 
 private:
+    friend void install_hook_noops(state& st);
+    friend void call_hook(state& st, hook h, const time::frame_state& fs);
+    void cache_hooks_(int hook_table);
+
  /// 底层的 Lua 状态。空表示尚未建立。
     lua_State* L_ = nullptr;
+    draw_transfer transfers_;
+    object_transfer objects_;
+    std::unique_ptr<double[]> batch_buffer_;
     bool jit_enabled_ = false;
 
  /// **安装根**（exe 所在目录）。由 `publish_install_root` 顺手记下。
@@ -214,9 +265,9 @@ private:
     std::string install_root_;
 
  /// 分派器的 registry 引用。-1 = 尚未安装。
- /// 【它为什么是唯一允许持有的 Lua 引用】：引擎拿不到 self，
- /// 只能经库层分派器回调；且只允许一个入口。
     int dispatcher_ref_ = -1;
+    int hook_cache_ref_ = -1;
+    int traceback_ref_ = -1;
 
  /// 上一次错误的字符串表示（由 last_error_string 返回）。
  ///
@@ -265,6 +316,10 @@ void seal_environment(state& st);
 /// 这一点曾与"WagLib/hooks.lua 做步骤 0 的脚本侧一半"的说法冲突，现已
 /// 改为：**hooks.lua 只做启动期自检，不重列名字**。
 void install_hook_noops(state& st);
+
+#if defined(WAG_HAVE_LUAJIT)
+[[nodiscard]] bool is_noop_hook_fn(int (*fn)(lua_State*)) noexcept;
+#endif
 
 /// 启动期自检：`wag.hook` 上的现有成员是否都是函数。
 ///

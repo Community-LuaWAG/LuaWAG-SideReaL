@@ -250,6 +250,9 @@ void build_trace(lua_State* L) {
 void install_trace(lua_State* L) noexcept {
 #if defined(WAG_HAVE_LUAJIT)
     g_lua = L;
+    g_code.reserve(32);
+    g_hook.reserve(32);
+    g_phase.reserve(32);
     wag::set_trace_provider(&capture_current_trace);
 #else
     (void)L;

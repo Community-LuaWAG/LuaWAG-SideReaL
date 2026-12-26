@@ -31,6 +31,13 @@
 #include "rng/rng.hpp"
 #include "script/hook.hpp"
 #include "script/state.hpp"
+#include "script/u32.hpp"
+#include "script/instance_batch.hpp"
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define WAG_INSTANCE_AVX2 1
+#endif
 #include "text/font.hpp"
 #include "platform/paths.hpp"
 #include "platform/utf8_path.hpp"
@@ -55,6 +62,7 @@
 #if defined(WAG_HAVE_LUAJIT)
 extern "C" {
 #include <lua.h>
+#include <lualib.h>
 #include <lauxlib.h>
 }
 
@@ -298,20 +306,20 @@ bool exact_handle(double n, lua_Integer& out) {
 /// ③ **C 类（池满 ×2）本轮没做**：`spawn` / `replace` 里的 `allocate()`
 /// 仍是 `fail_internal` ⇒ 池满依然终止。要换成 `try_allocate` + 交界处报。
 ///
-/// ④ `write_batch` 校验并暂存整批字段，全部合法后才写回容器。
+/// ④ `write_batch` 校验整批字段，全部合法后才写回容器。
 ///
 /// ⑤ 深层的 `get()` / `fail_bad_handle` 一行未动 —— 它们从此成为
 /// **真正的不可达断言**（附录 A 的架构立场由此恢复）。若哪天再被触发，
 /// 说明交界处又漏了一个入口。
 /// =============================================================================
-wag::container::container* require_container(wag::engine& eng,
+const wag::container::container* require_container(wag::engine& eng,
                                             wag::container::handle h,
                                             const char* where, int batch_row = 0) {
     using namespace wag::container;
 
     const handle_failure f = eng.containers().probe(h);
     if (f == handle_failure::none) {
-        return eng.containers().try_get(h);
+        return eng.containers().try_get_const(h);
     }
 
  // 只有"池存在但句柄不对"时，才说得清池名与下标。
@@ -1096,17 +1104,7 @@ float read_vertex_number(lua_State* L, int tbl, const char* field, int vtx) {
     return static_cast<float>(v);
 }
 
-constexpr char instance_batch_type[] = "SideReaL.InstanceBatch";
-
-struct instance_batch {
-    std::uint64_t image;
-    int count;
-    float width;
-    float height;
-
-    // Positions and validation workspace share the lifetime of the Lua userdata.
-    float* positions() { return reinterpret_cast<float*>(this + 1); }
-};
+char kDrawTransferKey;
 
 int batch_index(lua_State* L, int arg, int lower, int upper) {
     const double n = luaL_checknumber(L, arg);
@@ -1121,8 +1119,102 @@ bool batch_float(double n) {
     return n >= -limit && n <= limit;
 }
 
+draw_transfer& transfer_of(lua_State* L) {
+    lua_pushlightuserdata(L, &kDrawTransferKey);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    auto* transfer = static_cast<draw_transfer*>(lua_touserdata(L, -1));
+    lua_pop(L, 1);
+    return *transfer;
+}
+
 instance_batch* check_instance_batch(lua_State* L) {
-    return static_cast<instance_batch*>(luaL_checkudata(L, 1, instance_batch_type));
+    auto* batch = static_cast<instance_batch*>(luaL_checkudata(L, 1, instance_batch_type));
+    if (!transfer_of(L).live_batches.contains(batch)) luaL_argerror(L, 1, instance_batch_type);
+    return batch;
+}
+
+int l_instance_gc(lua_State* L) {
+    auto* batch = static_cast<instance_batch*>(lua_touserdata(L, 1));
+    if (transfer_of(L).live_batches.erase(batch)) delete[] batch->regions;
+    return 0;
+}
+
+bool ensure_regions(instance_batch& batch) {
+    if (batch.regions || !batch.count) return true;
+    const auto size = static_cast<std::size_t>(batch.count) * 4;
+    batch.regions = new (std::nothrow) float[size * 2];
+    if (!batch.regions) return false;
+    std::fill_n(batch.regions, size, std::numeric_limits<float>::quiet_NaN());
+    return true;
+}
+
+#if defined(WAG_INSTANCE_AVX2)
+[[gnu::target("avx2")]]
+int interleave_u32(float* dst, const std::uint32_t* x, const std::uint32_t* y, int n) {
+    const auto sign = _mm256_set1_epi32(INT32_MIN);
+    int i = 0;
+    for (; i <= n - 8; i += 8) {
+        const auto vx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
+        const auto vy = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y + i));
+        if (!_mm256_testz_si256(_mm256_or_si256(vx, vy), sign)) {
+            // Preserve the single rounding of an unsigned conversion above INT32_MAX.
+            for (int j = i; j < i + 8; ++j) {
+                dst[2*j] = static_cast<float>(x[j]);
+                dst[2*j+1] = static_cast<float>(y[j]);
+            }
+            continue;
+        }
+        const auto fx = _mm256_cvtepi32_ps(vx), fy = _mm256_cvtepi32_ps(vy);
+        const auto lo = _mm256_unpacklo_ps(fx, fy), hi = _mm256_unpackhi_ps(fx, fy);
+        _mm256_storeu_ps(dst + 2*i, _mm256_permute2f128_ps(lo, hi, 0x20));
+        _mm256_storeu_ps(dst + 2*i + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+    }
+    return i;
+}
+
+[[gnu::target("avx2")]]
+std::size_t stage_f32(float* dst, const unsigned char* src, std::size_t length) {
+    const auto exp = _mm256_set1_epi32(0x7f800000);
+    std::size_t i = 0;
+    for (; i + 8 <= length; i += 8) {
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 4*i));
+        const auto bad = _mm256_cmpeq_epi32(_mm256_and_si256(v, exp), exp);
+        if (!_mm256_testz_si256(bad, bad)) break;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), v);
+    }
+    return i;
+}
+#endif
+
+void write_columns(instance_batch& batch, int first, u32_column_view x, u32_column_view y, int n) {
+    float* dst = batch.active_positions() + first * 2;
+    int i = 0;
+#if defined(WAG_INSTANCE_AVX2)
+    if (__builtin_cpu_supports("avx2")) i = interleave_u32(dst, x.values, y.values, n);
+#endif
+    for (; i < n; ++i) {
+        dst[2*i] = static_cast<float>(x.values[i]);
+        dst[2*i+1] = static_cast<float>(y.values[i]);
+    }
+}
+
+int l_set_positions_u32(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TUSERDATA);
+    auto* batch = check_instance_batch(L);
+    luaL_checktype(L, 2, LUA_TNUMBER);
+    const int first = batch_index(L, 2, 1, batch->count + 1);
+    const auto x = check_u32_column(L, 3);
+    const auto y = check_u32_column(L, 4);
+    int n = x.count;
+    if (lua_isnoneornil(L, 5)) {
+        luaL_argcheck(L, x.count == y.count, 4, "column length mismatch");
+    } else {
+        luaL_checktype(L, 5, LUA_TNUMBER);
+        n = batch_index(L, 5, 0, std::min(x.count, y.count));
+    }
+    luaL_argcheck(L, n <= batch->count - (first - 1), 5, "prefix exceeds remaining batch capacity");
+    write_columns(*batch, first - 1, x, y, n);
+    return 0;
 }
 
 int l_set_positions_f32(lua_State* L) {
@@ -1140,9 +1232,12 @@ int l_set_positions_f32(lua_State* L) {
     if (count > bytes / 8) return luaL_argerror(L, 3, "packed XY prefix too short");
     if (count == 0) return 0;
 
-    float* xy = batch->positions();
-    float* staged = xy + static_cast<std::size_t>(batch->count) * 2;
-    for (std::size_t i = 0; i < count * 2; ++i, p += 4) {
+    float* staged = batch->spare_positions();
+    std::size_t i = 0;
+#if defined(WAG_INSTANCE_AVX2)
+    if (__builtin_cpu_supports("avx2")) i = stage_f32(staged, p, count * 2);
+#endif
+    for (p += 4*i; i < count * 2; ++i, p += 4) {
         const std::uint32_t bits = std::uint32_t{p[0]} | (std::uint32_t{p[1]} << 8) |
                                    (std::uint32_t{p[2]} << 16) | (std::uint32_t{p[3]} << 24);
         if ((bits & 0x7f800000u) == 0x7f800000u) {
@@ -1150,33 +1245,54 @@ int l_set_positions_f32(lua_State* L) {
         }
         std::memcpy(staged + i, &bits, sizeof(bits));
     }
-    std::memcpy(xy + static_cast<std::size_t>(first) * 2, staged, count * 8);
+    batch->commit(first, static_cast<int>(count), false);
     return 0;
 }
 
-int l_instance_set_positions(lua_State* L) {
+#if defined(LUA_RAWF32)
+template<bool regions>
+bool transfer_table(instance_batch& batch, int first, const void* table, int n) {
+    constexpr int stride = regions ? 4 : 2;
+    int length = n < 0 ? -1 : n * stride;
+    float* spare = regions ? batch.spare_regions() : batch.spare_positions();
+    if (!lua_rawf32(table, spare, stride, (batch.count - first) * stride, &length)) return false;
+    batch.commit(first, length / stride, regions);
+    return true;
+}
+#endif
+
+template<bool regions>
+int instance_update(lua_State* L) {
     auto* batch = check_instance_batch(L);
     const int first = batch_index(L, 2, 1, batch->count + 1) - 1;
     luaL_checktype(L, 3, LUA_TTABLE);
-    float* const positions = batch->positions();
-    float* const staged = positions + batch->count * 2;
-    if (!lua_isnoneornil(L, 4)) {
-        const int length = 2 * batch_index(L, 4, 0, batch->count - first);
+    constexpr int stride = regions ? 4 : 2;
+    constexpr const char* method = regions ? "set_regions" : "set_positions";
+    constexpr const char* dense_error = regions ? "expected a dense array of u,v,w,h rectangles"
+                                                : "expected a dense array of x,y pairs";
+    if (regions && !ensure_regions(*batch)) return luaL_error(L, "instance region allocation failed");
+    float* staged = regions ? batch->spare_regions() : batch->spare_positions();
+    const int requested = lua_isnoneornil(L, 4) ? -1 : batch_index(L, 4, 0, batch->count - first);
+#if defined(LUA_RAWF32)
+    if (transfer_table<regions>(*batch, first, lua_topointer(L, 3), requested)) return 0;
+#endif
+    if (requested >= 0) {
+        const int length = stride * requested;
         for (int i = 0; i < length; ++i) {
             lua_rawgeti(L, 3, i + 1);
             const double n = lua_tonumber(L, -1);
             if (lua_type(L, -1) != LUA_TNUMBER || !batch_float(n)) {
-                return luaL_error(L, "set_positions: entry %d must be a finite float", i + 1);
+                return luaL_error(L, "%s: entry %d must be a finite float", method, i + 1);
             }
             staged[i] = static_cast<float>(n);
             lua_pop(L, 1);
         }
-        std::copy_n(staged, length, positions + 2 * first);
+        batch->commit(first, requested, regions);
         return 0;
     }
     const std::size_t length = lua_objlen(L, 3);
-    if (length % 2 != 0 || length > static_cast<std::size_t>(batch->count - first) * 2) {
-        return luaL_argerror(L, 3, "expected x,y pairs within batch capacity");
+    if (length % stride != 0 || length > static_cast<std::size_t>(batch->count - first) * stride) {
+        return luaL_argerror(L, 3, regions ? "expected u,v,w,h rectangles within batch capacity" : "expected x,y pairs within batch capacity");
     }
     // A Lua table with holes can report a valid-looking prefix length.
     // Validate its keys as well so a malformed update cannot commit that prefix.
@@ -1186,7 +1302,7 @@ int l_instance_set_positions(lua_State* L) {
     while (lua_next(L, 3)) {
         const double key = lua_tonumber(L, -2);
         if (lua_type(L, -2) != LUA_TNUMBER || !(key >= 1 && key <= length && std::floor(key) == key)) {
-            return luaL_argerror(L, 3, "expected a dense array of x,y pairs");
+            return luaL_argerror(L, 3, dense_error);
         }
         const int index = static_cast<int>(key);
         const double n = lua_tonumber(L, -1);
@@ -1198,11 +1314,11 @@ int l_instance_set_positions(lua_State* L) {
         ++seen;
         lua_pop(L, 1);
     }
-    if (seen != length) return luaL_argerror(L, 3, "expected a dense array of x,y pairs");
+    if (seen != length) return luaL_argerror(L, 3, dense_error);
     if (first_invalid != std::numeric_limits<int>::max()) {
-        return luaL_error(L, "set_positions: entry %d must be a finite float", first_invalid);
+        return luaL_error(L, "%s: entry %d must be a finite float", method, first_invalid);
     }
-    if (length) std::memcpy(positions + first * 2, staged, length * sizeof(float));
+    batch->commit(first, static_cast<int>(length / stride), regions);
     return 0;
 }
 
@@ -1221,9 +1337,75 @@ int instance_draw(lua_State* L) {
     const int remaining = batch->count - first;
     const int count = lua_isnoneornil(L, 5) ? remaining : batch_index(L, 5, 0, remaining);
     eng.renderer().draw_instances(batch->image, static_cast<std::int64_t>(layer), z,
-                                  batch->width, batch->height, batch->positions() + first * 2,
-                                  static_cast<std::size_t>(count));
+                                  batch->width, batch->height, batch->active_positions() + first * 2,
+                                  static_cast<std::size_t>(count), batch->batch_id, batch->uv_epoch,
+                                  batch->active_regions(), static_cast<std::size_t>(first));
     return 0;
+}
+
+extern "C" int wag_fast_prepare_glyphs(draw_transfer* xfer, std::size_t n) {
+    auto storage = std::unique_ptr<double[]>(new (std::nothrow) double[n]);
+    if (!storage) return 0;
+    xfer->glyphs = std::move(storage);
+    xfer->view.glyph_ptr = xfer->glyphs.get();
+    xfer->view.glyph_cap = n;
+    return 1;
+}
+
+bool exact_layer(double layer) {
+    constexpr double limit = 9007199254740991.0;
+    return layer >= -limit && layer <= limit && std::floor(layer) == layer;
+}
+
+extern "C" int wag_fast_commit_glyphs(wag::engine* eng, draw_transfer* xfer,
+                                       double image, double layer, double z, std::size_t n) {
+    lua_Integer handle;
+    if (!eng->draws_allowed() || !exact_handle(image, handle) || !exact_layer(layer) ||
+        !std::isfinite(z) || n > xfer->view.glyph_cap) return 0;
+    return eng->renderer().submit_glyphs(handle, static_cast<std::int64_t>(layer), z,
+                                         xfer->view.glyph_ptr, n, true);
+}
+
+bool valid_range(int capacity, double first, double count) {
+    return first >= 1 && first <= capacity + 1 && first == std::floor(first) &&
+           count >= 0 && count <= capacity + 1 - first && count == std::floor(count);
+}
+
+#if defined(LUA_RAWF32)
+template<int stride>
+int fast_batch_update(void* owner, void* self, const void* a, const void* b,
+                      double first, double count, int counted) {
+    if (!static_cast<draw_transfer*>(owner)->live_batches.contains(self)) return 0;
+    auto& batch = *static_cast<instance_batch*>(self);
+    if (!valid_range(batch.count, first, count)) return 0;
+    const int start = static_cast<int>(first) - 1;
+    if constexpr (stride == 0) {
+        const auto x = u32_payload(a), y = u32_payload(b);
+        if (!counted && x.count != y.count) return 0;
+        const int n = counted ? static_cast<int>(count) : x.count;
+        if (n > std::min(x.count, y.count) || n > batch.count - start) return 0;
+        write_columns(batch, start, x, y, n);
+        return 1;
+    } else {
+        // A cold region allocation belongs to the interpreter. The trace only
+        // writes private storage, with no VM callbacks before publication.
+        if (stride == 4 && !batch.regions && batch.count) return 0;
+        return transfer_table<stride == 4>(batch, start, a, counted ? static_cast<int>(count) : -1);
+    }
+}
+#endif
+
+extern "C" int wag_fast_instance_draw(wag::engine* eng, draw_transfer* xfer, void* self,
+                                      double layer, double z, double first, double count, int full) {
+    if (!xfer->live_batches.contains(self) || !eng->draws_allowed() ||
+        !exact_layer(layer) || !std::isfinite(z)) return 0;
+    auto* batch = static_cast<instance_batch*>(self);
+    if (full) count = batch->count;
+    if (!valid_range(batch->count, first, count)) return 0;
+    const int start = static_cast<int>(first) - 1;
+    return eng->renderer().submit_instances(batch->image, static_cast<std::int64_t>(layer), z,
+        batch->width, batch->height, batch->active_positions() + start * 2, static_cast<std::size_t>(count),
+        batch->batch_id, batch->uv_epoch, batch->active_regions(), start, true);
 }
 
 int l_instance_draw(lua_State* L) {
@@ -1250,10 +1432,12 @@ int l_new_instance_batch(lua_State* L) {
         return luaL_error(L, "new_instance_batch dimensions must be finite floats");
     }
     void* storage = lua_newuserdata(L, sizeof(instance_batch) + count * bytes_per_instance);
-    auto* batch = new (storage) instance_batch{image, count, static_cast<float>(width),
+    static std::uint64_t next_id = 0;
+    auto* batch = new (storage) instance_batch{image, ++next_id, 0, nullptr, count, static_cast<float>(width),
                                                static_cast<float>(height)};
     new (batch->positions()) float[static_cast<std::size_t>(count) * 4];
     std::fill_n(batch->positions(), count * 2, 0.0f);
+    transfer_of(L).live_batches.insert(batch);
     luaL_getmetatable(L, instance_batch_type);
     lua_setmetatable(L, -2);
     return 1;
@@ -1276,8 +1460,38 @@ int l_new_instance_batch(lua_State* L) {
 // "引擎拒绝数据矛盾"那条判据落在渲染层，而参数形状（是不是数字）落在这一层。
 // ⇒ 这个不一致是**既有事实**，全文件统一裁决归"错误分级"那一批。
 // -----------------------------------------------------------------------------
+extern "C" int wag_fast_draw_image7(void* raw_eng, double image, double layer,
+                                     double z, double x, double y, double w, double h) noexcept {
+    auto* eng = static_cast<wag::engine*>(raw_eng);
+    constexpr double max_exact_integer = 9007199254740991.0;
+    if (!eng->draws_allowed() || !(image > 0.0 && image <= max_exact_integer) ||
+        !(layer >= -max_exact_integer && layer <= max_exact_integer)) {
+        return 0;
+    }
+    const auto handle = static_cast<std::int64_t>(image);
+    if (static_cast<double>(handle) != image) return 0;
+    return eng->renderer().draw_image_fast7_(handle, static_cast<std::int64_t>(layer),
+                                             z, x, y, w, h);
+}
+
+extern "C" int wag_fast_draw_image11(void* raw_eng, double image, double layer,
+                                     double z, double x, double y, double w, double h,
+                                     double u, double v, double uw, double uh) noexcept {
+    auto* eng = static_cast<wag::engine*>(raw_eng);
+    constexpr double max_exact_integer = 9007199254740991.0;
+    if (!eng->draws_allowed() || !(image > 0.0 && image <= max_exact_integer) ||
+        !(layer >= -max_exact_integer && layer <= max_exact_integer)) {
+        return 0;
+    }
+    const auto handle = static_cast<std::int64_t>(image);
+    if (static_cast<double>(handle) != image) return 0;
+    return eng->renderer().draw_image_fast11_(handle, static_cast<std::int64_t>(layer),
+                                              z, x, y, w, h, u, v, uw, uh);
+}
+
 int l_draw_image(lua_State* L) {
-    auto& eng = engine_of(L);
+    auto* eng_ptr = static_cast<wag::engine*>(lua_touserdata(L, lua_upvalueindex(1)));
+    auto& eng = eng_ptr ? *eng_ptr : engine_of(L);
 
  // ---- ⓪ 相位守卫（与 draw_vertices 同一条）----
     if (!eng.draws_allowed()) {
@@ -1285,6 +1499,28 @@ int l_draw_image(lua_State* L) {
                           "draw_image 在渲染相位之外被调用 —— "
                           "所有绘制必须发生在渲染相位的钩子里"
                           "（on_render_begin/main/pause/ext/end）");
+    }
+
+    const int arity = lua_gettop(L);
+    if ((arity == 7 || arity == 11) &&
+        lua_type(L, 1) == LUA_TNUMBER && lua_type(L, 2) == LUA_TNUMBER &&
+        lua_type(L, 3) == LUA_TNUMBER && lua_type(L, 4) == LUA_TNUMBER &&
+        lua_type(L, 5) == LUA_TNUMBER && lua_type(L, 6) == LUA_TNUMBER &&
+        lua_type(L, 7) == LUA_TNUMBER) {
+        if (arity == 7 &&
+            wag_fast_draw_image7(&eng, lua_tonumber(L, 1), lua_tonumber(L, 2),
+                                 lua_tonumber(L, 3), lua_tonumber(L, 4),
+                                 lua_tonumber(L, 5), lua_tonumber(L, 6), lua_tonumber(L, 7))) {
+            return 0;
+        }
+        if (arity == 11 && lua_type(L, 8) == LUA_TNUMBER && lua_type(L, 9) == LUA_TNUMBER &&
+            lua_type(L, 10) == LUA_TNUMBER && lua_type(L, 11) == LUA_TNUMBER &&
+            wag_fast_draw_image11(&eng, lua_tonumber(L, 1), lua_tonumber(L, 2),
+                                  lua_tonumber(L, 3), lua_tonumber(L, 4), lua_tonumber(L, 5),
+                                  lua_tonumber(L, 6), lua_tonumber(L, 7), lua_tonumber(L, 8),
+                                  lua_tonumber(L, 9), lua_tonumber(L, 10), lua_tonumber(L, 11))) {
+            return 0;
+        }
     }
 
  // ---- ① 逐个参数：先只保证"是数字"（深度校验在渲染层）----
@@ -1500,9 +1736,15 @@ int l_draw_glyphs(lua_State* L) {
     }
 
  // ---- ③ 逐个数读出（类型 + 颜色范围；有限值交给渲染层同一份实现）----
-    static std::vector<double> scratch;
-    scratch.clear();
-    scratch.reserve(n);
+    // Keep fallback storage rooted until the renderer consumes it.
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_pushnil(L);
+    lua_replace(L, lua_upvalueindex(1));
+    if (lua_objlen(L, -1) < n * sizeof(double)) {
+        lua_pop(L, 1);
+        lua_newuserdata(L, n * sizeof(double));
+    }
+    auto* scratch = static_cast<double*>(lua_touserdata(L, -1));
     for (std::size_t i = 1; i <= n; ++i) {
         lua_rawgeti(L, 4, static_cast<lua_Integer>(i));
         if (!lua_isnumber(L, -1)) {
@@ -1520,12 +1762,13 @@ int l_draw_glyphs(lua_State* L) {
                 L, "draw_glyphs 的第 %zu 个图元的 color 超出 ARGB 范围 [0, 4294967295]，got %g",
                 i / 9u, v));
         }
-        scratch.push_back(v);
+        scratch[i - 1] = v;
     }
 
  // ---- ④ 交给渲染层（它再做一次整批有限值校验 —— 那是唯一的一份）----
     eng.renderer().draw_glyphs(static_cast<std::uint64_t>(raw_image), layer, z,
-                               scratch.data(), scratch.size());
+                               scratch, n);
+    lua_replace(L, lua_upvalueindex(1));
     return 0;
 }
 
@@ -1562,6 +1805,123 @@ const char* tex_alpha_catalog() {
 /// 4 个顶点色模式的可读清单。
 const char* vertex_color_catalog() {
     return "Mul / Add / Sub / Alphablend";
+}
+
+std::uint32_t read_shader_handle(lua_State* L, int index, const draw::renderer& renderer) {
+    if (lua_isnil(L, index)) return 0;
+    if (!lua_isnumber(L, index)) {
+        luaL_error(L, "set_state 的 shader 必须是句柄或 nil，got %s", luaL_typename(L, index));
+    }
+    const double raw = lua_tonumber(L, index);
+    if (raw == 0.0) return 0;
+    char got_buf[64];
+    if (!std::isfinite(raw) || raw < 1.0 || raw > 4294967295.0 ||
+        std::floor(raw) != raw) {
+        std::snprintf(got_buf, sizeof(got_buf), "shader=%g", raw);
+        error_value e;
+        e.cls = error_class::boundary_validation;
+        e.where = "set_state 的 shader";
+        e.got = got_buf;
+        e.want = "一个正整数句柄（1..4294967295），或 0/nil 表示内建变体";
+        e.sentence = "set_state 的 shader 不是合法句柄";
+        fail_boundary(e);
+    }
+    const std::uint32_t handle = static_cast<std::uint32_t>(raw);
+    if (!renderer.valid_shader_handle(handle)) {
+        std::snprintf(got_buf, sizeof(got_buf), "handle=%u",
+                      static_cast<unsigned>(handle));
+        error_value e;
+        e.cls = error_class::boundary_validation;
+        e.where = "set_state 的 shader";
+        e.got = got_buf;
+        e.want = "一个仍有效的 load_shader 句柄（0/nil = 内建）；"
+                 "卸载或同名覆盖后旧句柄失效";
+        e.sentence = "使用失效的着色器句柄";
+        fail_boundary(e);
+    }
+    return handle;
+}
+
+void read_shader_params(lua_State* L, int index, float (&params)[4]) {
+    if (!lua_istable(L, index)) {
+        luaL_error(L, "set_state 的 shader_params 必须是表，got %s", luaL_typename(L, index));
+    }
+    for (int k = 1; k <= 4; ++k) {
+        lua_rawgeti(L, index, k);
+        params[k - 1] = lua_isnumber(L, -1) ? static_cast<float>(lua_tonumber(L, -1)) : 0.0f;
+        lua_pop(L, 1);
+    }
+}
+
+bool valid_shader_box(double x, double y, double w, double h) noexcept {
+    return batch_float(x) && batch_float(y) && batch_float(w) && batch_float(h) &&
+           batch_float(x + w) && batch_float(y + h);
+}
+
+void submit_shader_box(draw::renderer& renderer, std::uint32_t handle,
+                       double x, double y, double w, double h, std::int64_t layer,
+                       double z, const float* params) {
+    // Add in Lua's double precision before narrowing each final coordinate.
+    const auto left = static_cast<float>(x);
+    const auto top = static_cast<float>(y);
+    const auto right = static_cast<float>(x + w);
+    const auto bottom = static_cast<float>(y + h);
+    const auto u = static_cast<float>(w);
+    const auto v = static_cast<float>(h);
+    const draw::vertex quad[4] = {
+        {left,  top,    0.0f, 0.0f, v,    0xFFFFFFFFu},
+        {right, top,    0.0f, u,    v,    0xFFFFFFFFu},
+        {right, bottom, 0.0f, u,    0.0f, 0xFFFFFFFFu},
+        {left,  bottom, 0.0f, 0.0f, 0.0f, 0xFFFFFFFFu},
+    };
+    renderer.draw_shader_quad(handle, layer, z, quad, params);
+}
+
+extern "C" int wag_fast_draw_shader_box(void* raw_eng, double shader, double x, double y,
+                                         double w, double h, double layer, double z,
+                                         int has_params, double p1, double p2,
+                                         double p3, double p4) noexcept {
+    auto& eng = *static_cast<wag::engine*>(raw_eng);
+    if (!eng.draws_allowed() || !(shader >= 1 && shader <= UINT32_MAX) ||
+        !(std::abs(layer) <= 9007199254740991.0) || !std::isfinite(z) ||
+        !valid_shader_box(x, y, w, h)) return 0;
+    const auto handle = static_cast<std::uint32_t>(shader);
+    if (handle != shader || !eng.renderer().valid_shader_handle(handle)) return 0;
+    const float params[] = {static_cast<float>(p1), static_cast<float>(p2),
+                            static_cast<float>(p3), static_cast<float>(p4)};
+    try {
+        submit_shader_box(eng.renderer(), handle, x, y, w, h, static_cast<std::int64_t>(layer),
+                          z, has_params ? params : nullptr);
+        return 1;
+    } catch (...) {
+        // Exceptions cannot cross a LuaJIT FFI call.
+        return 0;
+    }
+}
+
+int l_draw_shader_box(lua_State* L) {
+    auto& eng = engine_of(L);
+    if (!eng.draws_allowed()) return luaL_error(L, "draw_shader_box 在渲染相位之外被调用");
+    auto& renderer = eng.renderer();
+    const auto handle = read_shader_handle(L, 1, renderer);
+    const double x = luaL_checknumber(L, 2);
+    const double y = luaL_checknumber(L, 3);
+    const double w = luaL_checknumber(L, 4);
+    const double h = luaL_checknumber(L, 5);
+    const double layer = luaL_checknumber(L, 6);
+    const double z = luaL_checknumber(L, 7);
+    if (!valid_shader_box(x, y, w, h)) {
+        return luaL_error(L, "draw_shader_box coordinates must be finite floats");
+    }
+    if (!std::isfinite(layer)) return luaL_argerror(L, 6, "layer must be finite");
+    if (!std::isfinite(z)) return luaL_argerror(L, 7, "depth must be finite");
+    float params[4];
+    const bool has_params = !lua_isnoneornil(L, 8);
+    if (has_params) read_shader_params(L, 8, params);
+
+    submit_shader_box(renderer, handle, x, y, w, h, lua_tointeger(L, 6), z,
+                      has_params ? params : nullptr);
+    return 0;
 }
 
 /// wag.draw.set_state{ blend = "Add", ... }
@@ -1632,63 +1992,18 @@ int l_draw_set_state(lua_State* L) {
  // 否则 L3（：失效句柄使用 ⇒ L3）。绝不把无效句柄留到发射时
  // 静默回退到内建变体。
         if (std::strcmp(key, "shader") == 0) {
-            if (lua_isnil(L, -1) || (lua_isnumber(L, -1) && lua_tonumber(L, -1) == 0.0)) {
-                engine_of(L).renderer().reset_shader();
-                lua_pop(L, 1);
-                continue;
-            }
-            if (!lua_isnumber(L, -1)) {
-                const char* tn = luaL_typename(L, -1);
-                lua_pop(L, 2);
-                return luaL_error(L, "set_state 的 shader 必须是句柄或 nil，got %s", tn);
-            }
-            const double raw = static_cast<double>(lua_tonumber(L, -1));
-            char got_buf[64];
-            if (!std::isfinite(raw) || raw < 1.0 || raw > 4294967295.0 ||
-                std::floor(raw) != raw) {
-                std::snprintf(got_buf, sizeof(got_buf), "shader=%g", raw);
-                error_value e;
-                e.cls = error_class::boundary_validation;
-                e.where = "set_state 的 shader";
-                e.got = got_buf;
-                e.want = "一个正整数句柄（1..4294967295），或 0/nil 表示内建变体";
-                e.sentence = "set_state 的 shader 不是合法句柄";
-                fail_boundary(e);
-            }
-            const std::uint32_t handle = static_cast<std::uint32_t>(raw);
-            if (!engine_of(L).renderer().valid_shader_handle(handle)) {
-                std::snprintf(got_buf, sizeof(got_buf), "handle=%u",
-                              static_cast<unsigned>(handle));
-                error_value e;
-                e.cls = error_class::boundary_validation;
-                e.where = "set_state 的 shader";
-                e.got = got_buf;
-                e.want = "一个仍有效的 load_shader 句柄（0/nil = 内建）；"
-                         "卸载或同名覆盖后旧句柄失效";
-                e.sentence = "使用失效的着色器句柄";
-                fail_boundary(e);
-            }
-            engine_of(L).renderer().set_shader(handle);
+            auto& renderer = engine_of(L).renderer();
+            const auto handle = read_shader_handle(L, -1, renderer);
+            if (handle) renderer.set_shader(handle);
+            else renderer.reset_shader();
             lua_pop(L, 1);
             continue;
         }
 
- // ---- `shader_params`（2026-10-19）：4 个浮点，进 `u_params`（vec4）----
         if (std::strcmp(key, "shader_params") == 0) {
-            if (!lua_istable(L, -1)) {
-                const char* tn = luaL_typename(L, -1);
-                lua_pop(L, 2);
-                return luaL_error(L, "set_state 的 shader_params 必须是表，got %s", tn);
-            }
-            float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            for (int k = 1; k <= 4; ++k) {
-                lua_rawgeti(L, -1, k);
-                if (lua_isnumber(L, -1)) {
-                    p[k - 1] = static_cast<float>(lua_tonumber(L, -1));
-                }
-                lua_pop(L, 1);
-            }
-            engine_of(L).renderer().set_shader_params(p);
+            float params[4];
+            read_shader_params(L, -1, params);
+            engine_of(L).renderer().set_shader_params(params);
             lua_pop(L, 1);
             continue;
         }
@@ -1789,10 +2104,22 @@ int l_draw_set_state(lua_State* L) {
 }
 
 /// wag.draw.get_state() -> { blend = "Add", texture_alpha = "Replace" }
-/// **只返回已显式设置的维**（未设置的维不出现）
+/// shader 为 0 表示内建变体；其余维仅在显式设置后返回。
 int l_draw_get_state(lua_State* L) {
     lua_newtable(L);
     auto& r = engine_of(L).renderer();
+    std::uint32_t shader;
+    lua_pushinteger(L, r.get_shader(shader) ? shader : 0);
+    lua_setfield(L, -2, "shader");
+    float params[4];
+    if (r.get_shader_params(params)) {
+        lua_createtable(L, 4, 0);
+        for (int i = 0; i < 4; ++i) {
+            lua_pushnumber(L, params[i]);
+            lua_rawseti(L, -2, i + 1);
+        }
+        lua_setfield(L, -2, "shader_params");
+    }
     wag::draw::blend_state s{};
     if (r.get_blend_state(s)) {
         lua_pushstring(L, wag::draw::blend_state_name(s));
@@ -2960,12 +3287,56 @@ int l_rng_reset(lua_State* L) {
 using namespace wag::container;
 
 /// 从 Lua 表按名字读字段；缺省返回 fallback，出现但不是合法类型 ⇒ L2。
+enum class write_field {
+    x, y, vx, vy, rot, sx, sy, z, rgba, frame, blend, vcolor, tex_alpha, motion, visible
+};
+
+constexpr const char* write_keys[] = {
+    "x", "y", "vx", "vy", "rot", "sx", "sy", "z", "rgba", "frame", "blend",
+    "vcolor", "tex_alpha", "motion", "visible"
+};
+
+// Stack projection follows M.new's field evaluation order and roots weak values
+// while later __index callbacks run.
+enum class spawn_field {
+    x, y, vx, vy, rot, sx, sy, rgba, layer, z, frame, blend, motion,
+    vcolor, tex_alpha, group, visible, class_id, img, collides, hit
+};
+constexpr const char* spawn_keys[] = {
+    "x", "y", "vx", "vy", "rot", "sx", "sy", "rgba", "layer", "z", "frame", "blend", "motion",
+    "vcolor", "tex_alpha", "group", "visible", "class", "img", "collides", "hit"
+};
+
 struct table_reader {
     lua_State* L;
     int t;
+    bool projected = false;
 
-    double number(const char* name, double fallback) {
+    const char* field(spawn_field key) {
+        const int i = static_cast<int>(key);
+        if (projected) lua_pushvalue(L, t + i);
+        else lua_getfield(L, t, spawn_keys[i]);
+        return spawn_keys[i];
+    }
+
+    const char* field(const char* name) {
         lua_getfield(L, t, name);
+        return name;
+    }
+
+    const char* field(write_field key) {
+        const int index = static_cast<int>(key);
+        if (projected) lua_pushvalue(L, t + index);
+        else {
+            lua_pushvalue(L, lua_upvalueindex(index + 1));
+            lua_gettable(L, t);
+        }
+        return write_keys[index];
+    }
+
+    template<class Key>
+    double number(Key key, double fallback) {
+        const char* name = field(key);
         if (lua_isnil(L, -1)) {
             lua_pop(L, 1);
             return fallback;
@@ -2978,12 +3349,19 @@ struct table_reader {
         if (!std::isfinite(v)) {
             luaL_error(L, "参数 %s 必须是有限数", name);
         }
+        // Preserve legacy binary32 overflow rounding without an out-of-range cast.
+        if (!batch_float(v)) {
+            const float limit = std::abs(v) >= 0x1.ffffffp127
+                ? std::numeric_limits<float>::infinity() : std::numeric_limits<float>::max();
+            return v < 0 ? -limit : limit;
+        }
         return v;
     }
 
-    lua_Integer integer(const char* name, lua_Integer fallback, lua_Integer lo,
+    template<class Key>
+    lua_Integer integer(Key key, lua_Integer fallback, lua_Integer lo,
                         lua_Integer hi) {
-        lua_getfield(L, t, name);
+        const char* name = field(key);
         if (lua_isnil(L, -1)) {
             lua_pop(L, 1);
             return fallback;
@@ -2997,15 +3375,16 @@ struct table_reader {
             std::floor(static_cast<double>(n)) != static_cast<double>(n)) {
             luaL_error(L, "参数 %s 必须是整数", name);
         }
-        const lua_Integer v = static_cast<lua_Integer>(n);
-        if (v < lo || v > hi) {
+        // INT64_MAX rounds up to 2^63 in a Lua number.
+        if (n < static_cast<double>(lo) || n >= 0x1p63 || n > static_cast<double>(hi)) {
             luaL_error(L, "参数 %s 超出范围", name);
         }
-        return v;
+        return static_cast<lua_Integer>(n);
     }
 
-    bool boolean(const char* name, bool fallback) {
-        lua_getfield(L, t, name);
+    template<class Key>
+    bool boolean(Key key, bool fallback) {
+        const char* name = field(key);
         if (lua_isnil(L, -1)) {
             lua_pop(L, 1);
             return fallback;
@@ -3027,7 +3406,7 @@ struct table_reader {
 std::uint32_t read_container_img(lua_State* L, table_reader& r,
                                  const char* what, lua_Integer fallback) {
     constexpr lua_Integer kMaxImageHandle = 9007199254740991LL; // 2^53-1
-    const lua_Integer raw = r.integer("img", fallback, 0, kMaxImageHandle);
+    const lua_Integer raw = r.integer(spawn_field::img, fallback, 0, kMaxImageHandle);
     if (raw <= 0xFFFFFFFFLL) {
         return static_cast<std::uint32_t>(raw);
     }
@@ -3099,7 +3478,9 @@ hit_entry parse_hit(lua_State* L, int t) {
     if (!lua_isstring(L, -1)) {
         luaL_error(L, "hit.kind 必须是字符串：point / ellipse / rect");
     }
-    const std::string_view kind{lua_tostring(L, -1)};
+    std::size_t length;
+    const char* name = lua_tolstring(L, -1, &length);
+    const std::string_view kind{name, length};
     lua_pop(L, 1);
 
     hit_entry e{};
@@ -3125,7 +3506,7 @@ hit_entry parse_hit(lua_State* L, int t) {
         e.b = static_cast<float>(h);
     } else {
         luaL_error(L, "hit.kind 只能是 point / ellipse / rect，got %s",
-                   std::string(kind).c_str());
+                   name);
     }
 
     e.ox = static_cast<float>(r.number("ox", 0.0));
@@ -3235,10 +3616,15 @@ int l_container_set_dispatcher(lua_State* L) {
 // -----------------------------------------------------------------------------
 int l_container_register_class(lua_State* L) {
     auto& eng = engine_of(L);
-    const lua_Integer raw = luaL_checkinteger(L, 1);
-    if (raw < 0 || raw > 65535) {
-        wag::fail_script("register_class 的 class id 必须在 0..65535");
-        return 0;
+    // L2 只记日志。把拒绝结果传回库层，避免发布未登记的类。
+    const auto reject = [L](std::string_view message) {
+        wag::fail_script(message);
+        lua_pushboolean(L, 0);
+        return 1;
+    };
+    const double raw = luaL_checknumber(L, 1);
+    if (!(raw >= 0 && raw <= 65535 && std::floor(raw) == raw)) {
+        return reject("register_class 的 class id 必须在 0..65535 且为整数");
     }
     luaL_checktype(L, 2, LUA_TTABLE);
 
@@ -3262,8 +3648,7 @@ int l_container_register_class(lua_State* L) {
         }
         if (!lua_isfunction(L, -1)) {
             lua_pop(L, 1);
-            wag::fail_script(std::string("register_class 的 ") + names[i] + " 必须是函数");
-            return 0;
+            return reject(std::string("register_class 的 ") + names[i] + " 必须是函数");
         }
         mask |= class_registry::callback_bit(static_cast<class_callback>(i));
         lua_pop(L, 1);
@@ -3272,8 +3657,7 @@ int l_container_register_class(lua_State* L) {
     auto& reg = eng.containers().classes();
     const auto id = static_cast<std::uint16_t>(raw);
     if (reg.is_registered(id)) {
-        wag::fail_script("类 " + std::to_string(raw) + " 已注册（重复注册）");
-        return 0; // 不改变已有登记
+        return reject("类 " + std::to_string(id) + " 已注册（重复注册）");
     }
     reg.register_class(id, mask);
     return 0;
@@ -3299,56 +3683,33 @@ int l_container_new_pool(lua_State* L) {
     return 1;
 }
 
-int l_container_spawn(lua_State* L) {
-    auto& eng = engine_of(L);
-    const lua_Integer raw_pool =
-        read_handle_arg(L, 1, "spawn 的 pool id");
-    luaL_checktype(L, 2, LUA_TTABLE);
-    if (raw_pool > 0xFFFFFFFFLL) {
-        return luaL_error(L, "spawn 的 pool id 越界");
-    }
-
- // 未知键：拒绝（拼错一个字母必须当场报，而不是"这个字段没生效"）
-    lua_pushnil(L);
-    while (lua_next(L, 2) != 0) {
-        if (lua_type(L, -2) != LUA_TSTRING) {
-            luaL_error(L, "spawn 的参数名必须是字符串");
-        }
-        const std::string_view key{lua_tostring(L, -2)};
-        if (!is_spawn_key(key)) {
-            luaL_error(L, "spawn 不认识参数 %s（④ 字段不应传给引擎）",
-                       std::string(key).c_str());
-        }
-        lua_pop(L, 1);
-    }
-
+int spawn_from_fields(lua_State* L, wag::engine& eng, lua_Integer raw_pool, table_reader r) {
     wag::container::container c{};
     c.sx = 1.0f;
     c.sy = 1.0f;
     c.rgba = 0xFFFFFFFFu;
     c.visible = 1;
 
-    table_reader r{L, 2};
-    c.x = static_cast<float>(r.number("x", 0.0));
-    c.y = static_cast<float>(r.number("y", 0.0));
-    c.vx = static_cast<float>(r.number("vx", 0.0));
-    c.vy = static_cast<float>(r.number("vy", 0.0));
-    c.rot = static_cast<float>(r.number("rot", 0.0));
-    c.sx = static_cast<float>(r.number("sx", 1.0));
-    c.sy = static_cast<float>(r.number("sy", 1.0));
-    c.z = static_cast<float>(r.number("z", 0.0));
+    c.x = static_cast<float>(r.number(spawn_field::x, 0.0));
+    c.y = static_cast<float>(r.number(spawn_field::y, 0.0));
+    c.vx = static_cast<float>(r.number(spawn_field::vx, 0.0));
+    c.vy = static_cast<float>(r.number(spawn_field::vy, 0.0));
+    c.rot = static_cast<float>(r.number(spawn_field::rot, 0.0));
+    c.sx = static_cast<float>(r.number(spawn_field::sx, 1.0));
+    c.sy = static_cast<float>(r.number(spawn_field::sy, 1.0));
+    c.z = static_cast<float>(r.number(spawn_field::z, 0.0));
     c.layer = static_cast<std::int64_t>(r.integer(
-        "layer", 0, std::numeric_limits<std::int64_t>::min(),
+        spawn_field::layer, 0, std::numeric_limits<std::int64_t>::min(),
         std::numeric_limits<std::int64_t>::max()));
-    c.rgba = static_cast<std::uint32_t>(r.integer("rgba", 0xFFFFFFFF, 0, 0xFFFFFFFF));
-    c.frame = static_cast<std::uint16_t>(r.integer("frame", 0, 0, 65535));
+    c.rgba = static_cast<std::uint32_t>(r.integer(spawn_field::rgba, 0xFFFFFFFF, 0, 0xFFFFFFFF));
+    c.frame = static_cast<std::uint16_t>(r.integer(spawn_field::frame, 0, 0, 65535));
  //：blend 8 档 / vcolor 4 档 / tex_alpha 2 档 —— 越界即拒（不静默取模）
-    c.blend = static_cast<std::uint8_t>(r.integer("blend", 0, 0, 7));
-    c.vcolor = static_cast<std::uint8_t>(r.integer("vcolor", 0, 0, 3));
-    c.tex_alpha = static_cast<std::uint8_t>(r.integer("tex_alpha", 0, 0, 1));
-    c.motion = static_cast<std::uint8_t>(r.integer("motion", 0, 0, 255));
-    c.group = static_cast<std::uint8_t>(r.integer("group", 0, 0, 255));
-    c.class_id = static_cast<std::uint16_t>(r.integer("class", 0, 0, 65535));
+    c.blend = static_cast<std::uint8_t>(r.integer(spawn_field::blend, 0, 0, 7));
+    c.vcolor = static_cast<std::uint8_t>(r.integer(spawn_field::vcolor, 0, 0, 3));
+    c.tex_alpha = static_cast<std::uint8_t>(r.integer(spawn_field::tex_alpha, 0, 0, 1));
+    c.motion = static_cast<std::uint8_t>(r.integer(spawn_field::motion, 0, 0, 255));
+    c.group = static_cast<std::uint8_t>(r.integer(spawn_field::group, 0, 0, 255));
+    c.class_id = static_cast<std::uint16_t>(r.integer(spawn_field::class_id, 0, 0, 65535));
 
  //：未注册的 class ⇒ L3（"用了不存在的东西"，与句柄失效同性质）
     if (!eng.containers().classes().is_registered(c.class_id)) {
@@ -3365,12 +3726,12 @@ int l_container_spawn(lua_State* L) {
     if (!container_frame_is_legal(eng, c.img, static_cast<std::uint32_t>(c.frame))) {
         c.frame = 0;
     }
-    c.collides = r.boolean("collides", false) ? 1 : 0;
-    c.visible = r.boolean("visible", true) ? 1 : 0;
+    c.collides = r.boolean(spawn_field::collides, false) ? 1 : 0;
+    c.visible = r.boolean(spawn_field::visible, true) ? 1 : 0;
 
     bool has_hit = false;
     hit_entry hit{};
-    lua_getfield(L, 2, "hit");
+    r.field(spawn_field::hit);
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
     } else if (lua_istable(L, -1)) {
@@ -3414,42 +3775,215 @@ int l_container_spawn(lua_State* L) {
     return 1;
 }
 
+int l_container_spawn(lua_State* L) {
+    auto& eng = engine_of(L);
+    const lua_Integer raw_pool =
+        read_handle_arg(L, 1, "spawn 的 pool id");
+    luaL_checktype(L, 2, LUA_TTABLE);
+    if (raw_pool > 0xFFFFFFFFLL) {
+        return luaL_error(L, "spawn 的 pool id 越界");
+    }
+
+ // 未知键：拒绝（拼错一个字母必须当场报，而不是"这个字段没生效"）
+    lua_pushnil(L);
+    while (lua_next(L, 2) != 0) {
+        if (lua_type(L, -2) != LUA_TSTRING) {
+            luaL_error(L, "spawn 的参数名必须是字符串");
+        }
+        std::size_t length;
+        const char* name = lua_tolstring(L, -2, &length);
+        const std::string_view key{name, length};
+        if (!is_spawn_key(key)) {
+            luaL_error(L, "spawn 不认识参数 %s（④ 字段不应传给引擎）",
+                       name);
+        }
+        lua_pop(L, 1);
+    }
+
+    return spawn_from_fields(L, eng, raw_pool, {L, 2});
+}
+
+int l_container_spawn_object(lua_State* L) {
+    auto& eng = engine_of(L);
+    const auto raw_pool = read_handle_arg(L, 1, "spawn 的 pool id");
+    if (raw_pool > 0xFFFFFFFFLL) return luaL_error(L, "spawn 的 pool id 越界");
+    luaL_checktype(L, 3, LUA_TTABLE);
+    luaL_checkstack(L, 32, "spawn_object");
+    const int first = lua_gettop(L) + 1;
+    for (int i = 0; i < static_cast<int>(spawn_field::visible); ++i) {
+        lua_getfield(L, 3, spawn_keys[i]);
+        if (!lua_toboolean(L, -1)) {
+            lua_pop(L, 1);
+            lua_pushnil(L);
+        }
+    }
+    lua_getfield(L, 3, "visible");
+    const bool visible = !(lua_isboolean(L, -1) && !lua_toboolean(L, -1));
+    lua_pop(L, 1);
+    lua_pushboolean(L, visible);
+    if (lua_toboolean(L, 2)) lua_pushvalue(L, 2);
+    else lua_pushnil(L);
+    lua_getfield(L, 3, "img_id");
+    if (!lua_toboolean(L, -1)) {
+        lua_pop(L, 1);
+        lua_pushnil(L);
+    }
+    lua_getfield(L, 3, "hit");
+    const bool collides = !lua_isnil(L, -1);
+    lua_pop(L, 1);
+    lua_pushboolean(L, collides);
+    // The legacy conditional and assignment each evaluated b.hit.
+    lua_getfield(L, 3, "hit");
+    if (!lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        lua_getfield(L, 3, "hit");
+    }
+    return spawn_from_fields(L, eng, raw_pool, {L, first, true});
+}
+
+#if defined(LUA_CONTAINER)
+struct spawn_row {
+    wag::container::container value;
+    const void* hit;
+};
+
+struct hit_row {
+    std::uint8_t kind = 0;
+    float rx = -1, ry = -1, w = -1, h = -1, ox = 0, oy = 0;
+};
+
+void register_container_rows(lua_State* L, object_transfer& rows) {
+    using row = wag::container::container;
+    lua_RowField fields[] = {
+        {"x", offsetof(row, x), LUA_ROW_FLOAT, 0},
+        {"y", offsetof(row, y), LUA_ROW_FLOAT, 0},
+        {"vx", offsetof(row, vx), LUA_ROW_FLOAT, 0},
+        {"vy", offsetof(row, vy), LUA_ROW_FLOAT, 0},
+        {"rot", offsetof(row, rot), LUA_ROW_FLOAT, 0},
+        {"sx", offsetof(row, sx), LUA_ROW_FLOAT, 0},
+        {"sy", offsetof(row, sy), LUA_ROW_FLOAT, 0},
+        {"z", offsetof(row, z), LUA_ROW_FLOAT, 0},
+        {"rgba", offsetof(row, rgba), LUA_ROW_U32, 0},
+        {"frame", offsetof(row, frame), LUA_ROW_U16, 0},
+        {"blend", offsetof(row, blend), LUA_ROW_U8, 7},
+        {"vcolor", offsetof(row, vcolor), LUA_ROW_U8, 3},
+        {"tex_alpha", offsetof(row, tex_alpha), LUA_ROW_U8, 1},
+        {"motion", offsetof(row, motion), LUA_ROW_U8, 255},
+        {"visible", offsetof(row, visible), LUA_ROW_FALSE_ONLY, 0},
+        {"layer", offsetof(row, layer), LUA_ROW_SIGNED53, 0},
+        {"group", offsetof(row, group), LUA_ROW_U8, 255},
+        {"img_id", offsetof(row, img), LUA_ROW_U32, 0},
+        {"hit", offsetof(spawn_row, hit), LUA_ROW_TABLE, 0},
+    };
+    static_assert(offsetof(spawn_row, value) == 0);
+    rows.spawn = lua_rowschema(L, fields, std::size(fields));
+    luaL_ref(L, LUA_REGISTRYINDEX);
+
+    // write shares the prefix, but only nil preserves an existing value.
+    for (std::size_t i = 0; i < std::size(write_keys); ++i) {
+        if (fields[i].kind == LUA_ROW_FALSE_ONLY) fields[i].kind = LUA_ROW_BOOL;
+        else fields[i].kind |= LUA_ROW_STRICT;
+    }
+    rows.write = lua_rowschema(L, fields, std::size(write_keys));
+    luaL_ref(L, LUA_REGISTRYINDEX);
+    constexpr lua_RowField shape[] = {
+        {"kind", offsetof(hit_row, kind), LUA_ROW_HIT_KIND, 0},
+        {"rx", offsetof(hit_row, rx), LUA_ROW_DIMENSION, 0},
+        {"ry", offsetof(hit_row, ry), LUA_ROW_DIMENSION, 0},
+        {"w", offsetof(hit_row, w), LUA_ROW_DIMENSION, 0},
+        {"h", offsetof(hit_row, h), LUA_ROW_DIMENSION, 0},
+        {"ox", offsetof(hit_row, ox), static_cast<int>(LUA_ROW_STRICT) | LUA_ROW_FLOAT, 0},
+        {"oy", offsetof(hit_row, oy), static_cast<int>(LUA_ROW_STRICT) | LUA_ROW_FLOAT, 0},
+    };
+    rows.hit = lua_rowschema(L, shape, std::size(shape));
+    luaL_ref(L, LUA_REGISTRYINDEX);
+}
+
+bool needs_frame_warning(wag::engine& eng, const wag::container::container& c) {
+    if (c.img == 0 || c.frame == 0) return false;
+    const auto count = eng.renderer().image_frame_count(c.img);
+    return count != 0 && c.frame >= count;
+}
+
+extern "C" int wag_fast_container_write(void* owner, double raw_h, const void* table) noexcept {
+    auto& eng = *static_cast<wag::engine*>(owner);
+    lua_Integer raw = 0;
+    if (!exact_handle(raw_h, raw)) return 0;
+    const auto h = static_cast<handle>(raw);
+    const auto* current = eng.containers().try_get_const(h);
+    if (!current) return 0;
+    auto c = *current;
+    if (!lua_rawtable_row(table, eng.script().objects().write, &c) ||
+        needs_frame_warning(eng, c)) return 0;
+    *eng.containers().get(h) = c;
+    return 1;
+}
+
+extern "C" int wag_fast_container_pose(void* owner, double raw_h, double x, double y,
+                                       double rot, int mask) noexcept {
+    auto& eng = *static_cast<wag::engine*>(owner);
+    lua_Integer raw = 0;
+    if (!exact_handle(raw_h, raw)) return 0;
+    const auto h = static_cast<handle>(raw);
+    const auto* current = eng.containers().try_get_const(h);
+    if (!current || !batch_float(x) || !batch_float(y) || !batch_float(rot) ||
+        needs_frame_warning(eng, *current)) return 0;
+    auto* c = eng.containers().get(h);
+    if (mask & 1) c->x = static_cast<float>(x);
+    if (mask & 2) c->y = static_cast<float>(y);
+    if (mask & 4) c->rot = static_cast<float>(rot);
+    return 1;
+}
+#endif
+
 int l_container_write(lua_State* L) {
     auto& eng = engine_of(L);
     const lua_Integer raw = read_handle_arg(L, 1, "write 的 handle");
     luaL_checktype(L, 2, LUA_TTABLE);
 
-    wag::container::container* c =
-        require_container(eng, static_cast<handle>(raw), "write 的 handle");
+    const handle h = static_cast<handle>(raw);
+    const auto* current = require_container(eng, h, "write 的 handle");
 
  // 【为什么逐字段读，而不是遍历表】
  // 库层每帧把 ④ 表 b 整个传进来；b 里有 img/class/hp 这些 ④ 字段。
  // 遍历就会把"img"当成"运行时改图"来报错（只禁改图，不禁 b 里存着图名）。
  // ⇒ 这里只读**可变的结构体字段**，其余键一概不碰。
     table_reader r{L, 2};
-    c->x = static_cast<float>(r.number("x", c->x));
-    c->y = static_cast<float>(r.number("y", c->y));
-    c->vx = static_cast<float>(r.number("vx", c->vx));
-    c->vy = static_cast<float>(r.number("vy", c->vy));
-    c->rot = static_cast<float>(r.number("rot", c->rot));
-    c->sx = static_cast<float>(r.number("sx", c->sx));
-    c->sy = static_cast<float>(r.number("sy", c->sy));
-    c->z = static_cast<float>(r.number("z", c->z));
-    c->rgba = static_cast<std::uint32_t>(r.integer("rgba", c->rgba, 0, 0xFFFFFFFF));
+    if (lua_getmetatable(L, 2)) {
+        lua_pop(L, 1);
+        // Resolve __index before taking defaults: it may write another field or kill h.
+        r = {L, lua_gettop(L) + 1, true};
+        for (int i = 0; i < static_cast<int>(std::size(write_keys)); ++i) {
+            lua_pushvalue(L, lua_upvalueindex(i + 1));
+            lua_gettable(L, 2);
+        }
+        current = require_container(eng, h, "write 的 handle");
+    }
+    auto c = *current;
+    c.x = static_cast<float>(r.number(write_field::x, c.x));
+    c.y = static_cast<float>(r.number(write_field::y, c.y));
+    c.vx = static_cast<float>(r.number(write_field::vx, c.vx));
+    c.vy = static_cast<float>(r.number(write_field::vy, c.vy));
+    c.rot = static_cast<float>(r.number(write_field::rot, c.rot));
+    c.sx = static_cast<float>(r.number(write_field::sx, c.sx));
+    c.sy = static_cast<float>(r.number(write_field::sy, c.sy));
+    c.z = static_cast<float>(r.number(write_field::z, c.z));
+    c.rgba = static_cast<std::uint32_t>(r.integer(write_field::rgba, c.rgba, 0, 0xFFFFFFFF));
  //：越界 ⇒ L2 + 不生效（保持原值）；合法集合 [0, n)
     {
         const std::uint16_t want = static_cast<std::uint16_t>(
-            r.integer("frame", c->frame, 0, 65535));
-        if (container_frame_is_legal(eng, c->img, static_cast<std::uint32_t>(want))) {
-            c->frame = want;
+            r.integer(write_field::frame, c.frame, 0, 65535));
+        if (container_frame_is_legal(eng, c.img, static_cast<std::uint32_t>(want))) {
+            c.frame = want;
         }
     }
-    c->blend = static_cast<std::uint8_t>(r.integer("blend", c->blend, 0, 7));
-    c->vcolor = static_cast<std::uint8_t>(r.integer("vcolor", c->vcolor, 0, 3));
-    c->tex_alpha = static_cast<std::uint8_t>(
-        r.integer("tex_alpha", c->tex_alpha, 0, 1));
-    c->motion = static_cast<std::uint8_t>(r.integer("motion", c->motion, 0, 255));
-    c->visible = r.boolean("visible", c->visible != 0) ? 1 : 0;
+    c.blend = static_cast<std::uint8_t>(r.integer(write_field::blend, c.blend, 0, 7));
+    c.vcolor = static_cast<std::uint8_t>(r.integer(write_field::vcolor, c.vcolor, 0, 3));
+    c.tex_alpha = static_cast<std::uint8_t>(
+        r.integer(write_field::tex_alpha, c.tex_alpha, 0, 1));
+    c.motion = static_cast<std::uint8_t>(r.integer(write_field::motion, c.motion, 0, 255));
+    c.visible = r.boolean(write_field::visible, c.visible != 0) ? 1 : 0;
+    *eng.containers().get(h) = c;
     return 0;
 }
 
@@ -3516,6 +4050,171 @@ int l_container_write_positions(lua_State* L) {
 //
 // 按行、按列原始读取，整批有效后再按原顺序写入。
 // -----------------------------------------------------------------------------
+inline bool batch_integer(double value, double min, double max) noexcept {
+    if (!(value >= min && value <= max)) return false;
+    const auto iv = static_cast<std::int64_t>(value);
+    return static_cast<double>(iv) == value;
+}
+
+#if defined(LUA_CONTAINER)
+extern "C" double wag_fast_container_spawn_object(void* owner, double raw_pool,
+                                                   double raw_class, const void* table) noexcept {
+    auto& eng = *static_cast<wag::engine*>(owner);
+    auto& pools = eng.containers();
+    if (!batch_integer(raw_pool, 0, 0xffffffffu) || !batch_integer(raw_class, 0, 65535)) return 0;
+    const auto pool_id = static_cast<std::uint32_t>(raw_pool);
+    const auto class_id = static_cast<std::uint16_t>(raw_class);
+    if (pool_id >= pools.pool_count() || !pools.classes().is_registered(class_id)) return 0;
+
+    const auto& schemas = eng.script().objects();
+    spawn_row row{};
+    auto& c = row.value;
+    c.class_id = class_id;
+    c.sx = c.sy = 1.0f;
+    c.rgba = 0xffffffffu;
+    c.visible = 1;
+    if (!lua_rawtable_row(table, schemas.spawn, &row) || needs_frame_warning(eng, c)) return 0;
+
+    auto& pool = pools.pool(pool_id);
+    hit_entry hit{};
+    if (row.hit) {
+        hit_row shape;
+        if (!lua_rawtable_row(row.hit, schemas.hit, &shape) || !shape.kind) return 0;
+        hit.kind = static_cast<hit_kind>(shape.kind - 1);
+        if (hit.kind == hit_kind::ellipse) {
+            hit.a = shape.rx;
+            hit.b = shape.ry;
+        } else if (hit.kind == hit_kind::rect) {
+            hit.a = shape.w;
+            hit.b = shape.h;
+        }
+        hit.ox = shape.ox;
+        hit.oy = shape.oy;
+        if (hit.a < 0 || hit.b < 0 || !pool.side_table().reserve_for_add()) return 0;
+        c.collides = 1;
+    }
+    handle h = invalid_handle;
+    auto* slot = pool.try_allocate(h);
+    if (!slot) return 0;
+    *slot = c;
+    if (row.hit) pool.side_table().add(handle_index(h), hit);
+    return static_cast<double>(h);
+}
+#endif
+
+extern "C" double* wag_ffi_container_write_batch_grow(wag::engine* eng, int need) noexcept {
+    auto fresh = std::unique_ptr<double[]>(new (std::nothrow) double[need]);
+    if (!fresh) return nullptr;
+    auto& buffer = eng->script().batch_buffer();
+    buffer = std::move(fresh);
+    return buffer.get();
+}
+
+inline void commit_batch_row(wag::container::container_pool_set& pools, const double* r) noexcept {
+    auto* c = pools.try_get(static_cast<handle>(r[0]));
+    c->x = static_cast<decltype(c->x)>(r[1]);
+    c->y = static_cast<decltype(c->y)>(r[2]);
+    c->vx = static_cast<decltype(c->vx)>(r[3]);
+    c->vy = static_cast<decltype(c->vy)>(r[4]);
+    c->rot = static_cast<decltype(c->rot)>(r[5]);
+    c->sx = static_cast<decltype(c->sx)>(r[6]);
+    c->sy = static_cast<decltype(c->sy)>(r[7]);
+    c->z = static_cast<decltype(c->z)>(r[8]);
+    c->rgba = static_cast<decltype(c->rgba)>(r[9]);
+    c->frame = static_cast<decltype(c->frame)>(r[10]);
+    c->blend = static_cast<decltype(c->blend)>(r[11]);
+    c->motion = static_cast<decltype(c->motion)>(r[12]);
+    c->visible = static_cast<decltype(c->visible)>(r[13]);
+    c->layer = static_cast<decltype(c->layer)>(r[14]);
+    c->vcolor = static_cast<decltype(c->vcolor)>(r[15]);
+    c->tex_alpha = static_cast<decltype(c->tex_alpha)>(r[16]);
+}
+
+extern "C" int wag_ffi_container_write_batch_commit(wag::engine* eng, std::uint32_t pool,
+                                                     int n) noexcept {
+    auto& pools = eng->containers();
+    if (pool >= pools.pool_count()) return 0;
+    constexpr double exact = 9007199254740991.0;
+    const auto* data = eng->script().batch_buffer().get();
+    for (int i = 0; i < n; ++i) {
+        const double* r = data + i * 17;
+        if (!batch_integer(r[0], 0, exact) ||
+            pools.probe(static_cast<handle>(r[0])) != handle_failure::none) return 0;
+        for (int col = 1; col <= 8; ++col) {
+            if (!batch_float(r[col])) return 0;
+        }
+        if (!batch_integer(r[9], 0, 0xffffffffu) || !batch_integer(r[10], 0, 65535) ||
+            !batch_integer(r[11], 0, 7) || !batch_integer(r[12], 0, 255) ||
+            !batch_integer(r[13], 0, 1) || !batch_integer(r[14], -exact, exact) ||
+            !batch_integer(r[15], 0, 3) || !batch_integer(r[16], 0, 1)) return 0;
+    }
+    for (int i = 0; i < n; ++i) {
+        const double* r = data + i * 17;
+        commit_batch_row(pools, r);
+    }
+    return 1;
+}
+
+#if defined(LUA_RAWROWS)
+int bind_object_list(lua_State* L) {
+    auto& eng = engine_of(L);
+    auto& refs = eng.script().objects().lists;
+    const auto pool = static_cast<std::uint32_t>(lua_tointeger(L, 1));
+    if (pool >= eng.containers().pool_count()) return 0;
+    if (pool >= refs.size()) refs.resize(pool + 1, LUA_NOREF);
+    if (refs[pool] != LUA_NOREF) return 0;
+    lua_pushvalue(L, 2);
+    refs[pool] = luaL_ref(L, LUA_REGISTRYINDEX);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+extern "C" int try_publish_objects(wag::engine* eng, std::uint32_t pool, int n) noexcept {
+    auto& pools = eng->containers();
+    auto& vm = eng->script();
+    auto& batch = vm.objects();
+    if (pool >= pools.pool_count() || pool >= batch.lists.size() || batch.active ||
+        n <= 0 || n > std::numeric_limits<int>::max() / 17) return 0;
+    batch.active = true;
+    struct release {
+        bool& active;
+        ~release() { active = false; }
+    } guard{batch.active};
+    if (n > batch.capacity) {
+        auto* fresh = new (std::nothrow) object_row[n];
+        if (!fresh) return 0;
+        batch.rows.reset(fresh);
+        batch.capacity = n;
+    }
+    static constexpr object_row defaults{};
+    auto* rows = batch.rows.get();
+    if (!lua_rawrows(vm.raw(), batch.lists[pool], n, batch.schema, &defaults, rows))
+        return 0;
+    for (int i = 0; i < n; ++i) {
+        if (pools.probe(rows[i].handle) != handle_failure::none) return 0;
+    }
+    // No VM calls between probe and commit. Resolve each handle in list order.
+    for (int i = 0; i < n; ++i) {
+        const auto& r = rows[i];
+        auto* c = pools.try_get(r.handle);
+#if __has_cpp_attribute(assume)
+        [[assume(c != nullptr)]];
+#endif
+        // The common prefix ends immediately before the immutable image id.
+        static_assert(offsetof(object_row, z) == offsetof(wag::container::container, img));
+        std::memcpy(&c->layer, &r.layer, offsetof(object_row, z));
+        c->z = r.z;
+        c->frame = r.frame;
+        c->blend = r.blend;
+        c->visible = r.visible;
+        c->motion = r.motion;
+        c->vcolor = r.vcolor;
+        c->tex_alpha = r.tex_alpha;
+    }
+    return 1;
+}
+#endif
+
 int container_write_batch(lua_State* L) {
     auto& eng = engine_of(L);
     const lua_Integer raw_pool = read_handle_arg(L, 1, "write_batch 的 pool id");
@@ -3526,10 +4225,7 @@ int container_write_batch(lua_State* L) {
     }
 
     constexpr int fields = 17;
-    const auto in_integer_range = [](double value, double min, double max) {
-        return value >= min && value <= max && std::floor(value) == value;
-    };
-    if (!in_integer_range(raw_count, 0, std::numeric_limits<int>::max() / fields)) {
+    if (!batch_integer(raw_count, 0, std::numeric_limits<int>::max() / fields)) {
         return luaL_error(L, "write_batch 的行数必须是非负整数且不能超出 flat 索引范围");
     }
     const int n = static_cast<int>(raw_count);
@@ -3544,16 +4240,7 @@ int container_write_batch(lua_State* L) {
     if (n == 0) return 0;
     constexpr double kMaxExactLuaInt = 9007199254740991.0; // 2^53-1
 
-    // 同 draw_vertices 一样复用暂存；Lua 抛错可能长跳转，
-    // 不能把需要析构的缓冲交给它。这段只做 rawget 和数值转换，不派发回调。
-    using container = wag::container::container;
-    static std::vector<container*> targets;
-    static std::vector<container> values;
-    targets.clear();
-    values.clear();
-    targets.reserve(static_cast<std::size_t>(n));
-    values.reserve(static_cast<std::size_t>(n));
-
+    // Lua 抛错可能长跳转。先验证整批，避免跨调用保存目标指针和临时行。
     for (int i = 0; i < n; ++i) {
         const int base = i * fields;
         const auto bad_field = [i](const char* field, const char* got, const char* want) {
@@ -3583,11 +4270,10 @@ int container_write_batch(lua_State* L) {
                 std::snprintf(got, sizeof(got), "%g", value);
                 bad_field(field, got, "float 范围内的有限实数");
             }
-            return static_cast<float>(value);
         };
         const auto integer_at = [&](int offset, const char* field, double min, double max) {
             const double value = number_at(offset, field);
-            if (!in_integer_range(value, min, max)) {
+            if (!batch_integer(value, min, max)) {
                 char got[64];
                 char want[96];
                 std::snprintf(got, sizeof(got), "%g", value);
@@ -3598,37 +4284,60 @@ int container_write_batch(lua_State* L) {
         };
 
         const auto raw_handle = integer_at(1, "handle", 0, kMaxExactLuaInt);
-        container* const target = require_container(
-            eng, static_cast<handle>(raw_handle), "write_batch", i + 1);
-        container row = *target;
-        row.x = float_at(2, "x");
-        row.y = float_at(3, "y");
-        row.vx = float_at(4, "vx");
-        row.vy = float_at(5, "vy");
-        row.rot = float_at(6, "rot");
-        row.sx = float_at(7, "sx");
-        row.sy = float_at(8, "sy");
-        row.z = float_at(9, "z");
-        row.rgba = static_cast<std::uint32_t>(integer_at(10, "rgba", 0, 0xFFFFFFFFu));
-        row.frame = static_cast<std::uint16_t>(integer_at(11, "frame", 0, 65535));
-        row.blend = static_cast<std::uint8_t>(integer_at(12, "blend", 0, 7));
-        row.motion = static_cast<std::uint8_t>(integer_at(13, "motion", 0, 255));
-        row.visible = static_cast<std::uint8_t>(integer_at(14, "visible", 0, 1));
-        row.layer = integer_at(15, "layer", -kMaxExactLuaInt, kMaxExactLuaInt);
-        row.vcolor = static_cast<std::uint8_t>(integer_at(16, "vcolor", 0, 3));
-        row.tex_alpha = static_cast<std::uint8_t>(integer_at(17, "tex_alpha", 0, 1));
-        targets.push_back(target);
-        values.push_back(row);
+        (void)require_container(eng, static_cast<handle>(raw_handle), "write_batch", i + 1);
+        float_at(2, "x");
+        float_at(3, "y");
+        float_at(4, "vx");
+        float_at(5, "vy");
+        float_at(6, "rot");
+        float_at(7, "sx");
+        float_at(8, "sy");
+        float_at(9, "z");
+        integer_at(10, "rgba", 0, 0xFFFFFFFFu);
+        integer_at(11, "frame", 0, 65535);
+        integer_at(12, "blend", 0, 7);
+        integer_at(13, "motion", 0, 255);
+        integer_at(14, "visible", 0, 1);
+        integer_at(15, "layer", -kMaxExactLuaInt, kMaxExactLuaInt);
+        integer_at(16, "vcolor", 0, 3);
+        integer_at(17, "tex_alpha", 0, 1);
     }
 
-    for (std::size_t i = 0; i < targets.size(); ++i) {
-        *targets[i] = values[i];
+    // rawgeti 和数值转换不调用 Lua，校验与回写之间没有回调。
+    for (int i = 0; i < n; ++i) {
+        double row[fields];
+        for (int col = 0; col < fields; ++col) {
+            lua_rawgeti(L, 3, i * fields + col + 1);
+            row[col] = lua_tonumber(L, -1);
+            lua_pop(L, 1);
+        }
+        commit_batch_row(eng.containers(), row);
     }
     return 0;
 }
 
 int l_container_write_batch(lua_State* L) {
     return call_on_lua_thread(L, container_write_batch);
+}
+
+void kill_container(wag::container::container_pool_set& pools, handle h) {
+    container_pool& pool = pools.pool(handle_pool(h));
+    const std::uint32_t index = handle_index(h);
+    if (pool.side_table().find(index) != nullptr) {
+        pool.side_table().remove(index);
+    }
+    pools.kill(h); // 标记 dead；帧末 recycle
+}
+
+extern "C" int wag_fast_container_kill(void* owner, double raw_h) noexcept {
+    auto* eng = static_cast<wag::engine*>(owner);
+    lua_Integer raw = 0;
+    if (!exact_handle(raw_h, raw)) return 0;
+    const auto h = static_cast<handle>(raw);
+    auto& pools = eng->containers();
+    if (pools.probe(h) != handle_failure::none) return 0;
+    kill_container(pools, h);
+    return 1;
 }
 
 int l_container_kill(lua_State* L) {
@@ -3639,12 +4348,7 @@ int l_container_kill(lua_State* L) {
  // 【B 类 · 死句柄】原本 get ⇒ fail_internal ⇒ 终止
     (void)require_container(eng, h, "kill 的 handle");
 
-    container_pool& pool = eng.containers().pool(handle_pool(h));
-    const std::uint32_t index = handle_index(h);
-    if (pool.side_table().find(index) != nullptr) {
-        pool.side_table().remove(index);
-    }
-    eng.containers().kill(h); // 标记 dead；帧末 recycle
+    kill_container(eng.containers(), h);
     return 0;
 }
 
@@ -3745,7 +4449,7 @@ int l_container_alive(lua_State* L) {
     lua_Integer raw = 0;
     const bool exact = exact_handle(n, raw);
     lua_pushboolean(L, exact &&
-                           eng.containers().try_get(static_cast<handle>(raw)) != nullptr);
+                           eng.containers().try_get_const(static_cast<handle>(raw)) != nullptr);
     return 1;
 }
 
@@ -3756,12 +4460,14 @@ int l_container_set_hit(lua_State* L) {
 
     const handle h = static_cast<handle>(raw);
  // 【B 类 · 死句柄】原本 get ⇒ fail_internal ⇒ 终止
-    wag::container::container* c = require_container(eng, h, "set_hit 的 handle");
+    const auto* c = require_container(eng, h, "set_hit 的 handle");
     if (c->collides == 0) {
         return luaL_error(L, "collides=false 的容器不能设 hit（：免不免疫用 ④ 的 hit_enabled）");
     }
 
     const hit_entry e = parse_hit(L, 2);
+    (void)require_container(eng, h, "set_hit 的 handle");
+    (void)eng.containers().get(h);
     container_pool& pool = eng.containers().pool(handle_pool(h));
     const std::uint32_t index = handle_index(h);
     if (pool.side_table().find(index) != nullptr) {
@@ -3788,8 +4494,7 @@ int l_container_replace(lua_State* L) {
 
  // 旧容器必须有效（无效 ⇒ 交界处报 boundary，）
  // 【B 类 · 死句柄】原本 get ⇒ fail_internal ⇒ 终止
-    wag::container::container* old_c =
-        require_container(eng, old_h, "replace 的 old_handle");
+    auto c = *require_container(eng, old_h, "replace 的 old_handle");
 
  // 不可变字段：拒绝并**不改任何东西**（L2，可继续）
     static constexpr const char* forbidden[] = {"class", "group", "collides"};
@@ -3810,38 +4515,41 @@ int l_container_replace(lua_State* L) {
         if (lua_type(L, -2) != LUA_TSTRING) {
             luaL_error(L, "replace 的参数名必须是字符串");
         }
-        const std::string_view key{lua_tostring(L, -2)};
+        std::size_t length;
+        const char* name = lua_tolstring(L, -2, &length);
+        const std::string_view key{name, length};
         if (!is_spawn_key(key)) {
             luaL_error(L, "replace 不认识参数 %s（④ 字段不应传给引擎）",
-                       std::string(key).c_str());
+                       name);
         }
         lua_pop(L, 1);
     }
 
  // ① 字段：从旧容器全量拷贝，params 覆盖
-    wag::container::container c = *old_c;
     table_reader r{L, 2};
-    c.x = static_cast<float>(r.number("x", old_c->x));
-    c.y = static_cast<float>(r.number("y", old_c->y));
-    c.vx = static_cast<float>(r.number("vx", old_c->vx));
-    c.vy = static_cast<float>(r.number("vy", old_c->vy));
-    c.rot = static_cast<float>(r.number("rot", old_c->rot));
-    c.sx = static_cast<float>(r.number("sx", old_c->sx));
-    c.sy = static_cast<float>(r.number("sy", old_c->sy));
-    c.z = static_cast<float>(r.number("z", old_c->z));
+    c.x = static_cast<float>(r.number("x", c.x));
+    c.y = static_cast<float>(r.number("y", c.y));
+    c.vx = static_cast<float>(r.number("vx", c.vx));
+    c.vy = static_cast<float>(r.number("vy", c.vy));
+    c.rot = static_cast<float>(r.number("rot", c.rot));
+    c.sx = static_cast<float>(r.number("sx", c.sx));
+    c.sy = static_cast<float>(r.number("sy", c.sy));
+    c.z = static_cast<float>(r.number("z", c.z));
     c.layer = static_cast<std::int64_t>(r.integer(
-        "layer", old_c->layer, std::numeric_limits<std::int64_t>::min(),
+        "layer", c.layer, std::numeric_limits<std::int64_t>::min(),
         std::numeric_limits<std::int64_t>::max()));
-    c.rgba = static_cast<std::uint32_t>(r.integer("rgba", old_c->rgba, 0, 0xFFFFFFFF));
-    c.frame = static_cast<std::uint16_t>(r.integer("frame", old_c->frame, 0, 65535));
-    c.blend = static_cast<std::uint8_t>(r.integer("blend", old_c->blend, 0, 255));
-    c.motion = static_cast<std::uint8_t>(r.integer("motion", old_c->motion, 0, 255));
-    c.img = read_container_img(L, r, "write", old_c->img);
+    c.rgba = static_cast<std::uint32_t>(r.integer("rgba", c.rgba, 0, 0xFFFFFFFF));
+    c.frame = static_cast<std::uint16_t>(r.integer("frame", c.frame, 0, 65535));
+    c.blend = static_cast<std::uint8_t>(r.integer("blend", c.blend, 0, 7));
+    c.vcolor = static_cast<std::uint8_t>(r.integer("vcolor", c.vcolor, 0, 3));
+    c.tex_alpha = static_cast<std::uint8_t>(r.integer("tex_alpha", c.tex_alpha, 0, 1));
+    c.motion = static_cast<std::uint8_t>(r.integer("motion", c.motion, 0, 255));
+    c.img = read_container_img(L, r, "replace", c.img);
  //：换图之后 frame 也要重新对一次合法集合（越界 ⇒ L2 + 回落到 0）
     if (!container_frame_is_legal(eng, c.img, static_cast<std::uint32_t>(c.frame))) {
         c.frame = 0;
     }
-    c.visible = r.boolean("visible", old_c->visible != 0) ? 1 : 0;
+    c.visible = r.boolean("visible", c.visible != 0) ? 1 : 0;
 
  // hit：params 给则用；不给则沿用旧形状（的碰撞条目重登记）
     bool has_hit = false;
@@ -3862,6 +4570,7 @@ int l_container_replace(lua_State* L) {
         return 0;
     }
 
+    (void)require_container(eng, old_h, "replace 的 old_handle");
     container_pool& pool = eng.containers().pool(handle_pool(old_h));
     const std::uint32_t old_index = handle_index(old_h);
 
@@ -4594,6 +5303,9 @@ void register_primitives(state& st, wag::engine& eng) {
 #if defined(WAG_HAVE_LUAJIT)
     lua_State* L = st.raw();
     bind_engine(L, eng);
+    lua_pushlightuserdata(L, &kDrawTransferKey);
+    lua_pushlightuserdata(L, &st.transfers());
+    lua_rawset(L, LUA_REGISTRYINDEX);
 
 
     lua_getfield(L, (-10002), ("wag"));
@@ -4601,6 +5313,19 @@ void register_primitives(state& st, wag::engine& eng) {
         wag::fail_internal("注册引擎原语时 wag 表不存在（步骤 0 未生效）");
     }
 
+    int ffi_index = 0;
+    if (st.jit_enabled()) {
+        lua_pushcfunction(L, luaopen_ffi);
+        lua_call(L, 0, 1);
+        // Keep the FFI recorder's miscmap alive after sealing the public module.
+        lua_getfield(L, -1, "metatype");
+        lua_getfenv(L, -1);
+        lua_remove(L, -2);
+        luaL_ref(L, LUA_REGISTRYINDEX);
+        lua_insert(L, -2);
+        ffi_index = lua_gettop(L) - 1;
+    }
+    register_u32(L, ffi_index);
 
     lua_createtable(L, 0, 0);
     lua_pushcclosure(L, (l_engine_pause), 0); lua_setfield(L, -2, "pause");
@@ -4749,25 +5474,191 @@ void register_primitives(state& st, wag::engine& eng) {
 
 
     lua_createtable(L, 0, 0);
-    if (luaL_newmetatable(L, instance_batch_type)) {
-        lua_newtable(L);
-        WAG_SET_FN(L, set_positions_f32);
-        lua_pushcfunction(L, l_instance_set_positions);
-        lua_setfield(L, -2, "set_positions");
-        lua_pushcfunction(L, l_instance_draw);
-        lua_setfield(L, -2, "draw");
-        lua_setfield(L, -2, "__index");
-        lua_pushstring(L, instance_batch_type);
-        lua_setfield(L, -2, "__metatable");
+    lua_pushnil(L);
+    lua_pushcclosure(L, l_draw_glyphs, 1);
+    lua_pushcfunction(L, l_instance_draw);
+    if (ffi_index) {
+        constexpr char factory[] = R"lua(
+local glyph_slow, draw_slow, ffi, eng, owner, view,
+      prepare, submit, emit = ...
+local cast, type, select, getmetatable, floor = ffi.cast, type, select, getmetatable, math.floor
+eng, owner = cast("void *", eng), cast("void *", owner)
+view = cast("struct { double *glyph_ptr; size_t glyph_cap; } *", view)
+prepare = cast("int (*)(void *, size_t)", prepare)
+submit = cast("int (*)(void *, void *, double, double, double, size_t)", submit)
+emit = cast("int (*)(void *, void *, void *, double, double, double, double, int)", emit)
+-- A GC finalizer can re-enter the VM while a cold loop is copying. Its fallback
+-- uses separate storage, so it cannot resize or overwrite the active transfer.
+local copying = false
+-- Field loads of pointer and size_t box cdata when the caller is off trace.
+local glyph_buf, glyph_cap = view.glyph_ptr, tonumber(view.glyph_cap)
+local function glyphs(...)
+    local image, layer, z, flat = ...
+    if not copying and type(image)=="number" and type(layer)=="number" and type(z)=="number"
+       and type(flat)=="table" and getmetatable(flat)==nil and select("#",...)==4 then
+        local n = #flat
+        if n % 9 == 0 then
+            copying = true
+            if n > glyph_cap then
+                if prepare(owner,n)==0 then
+                    copying = false
+                    return glyph_slow(...)
+                end
+                glyph_buf, glyph_cap = view.glyph_ptr, n
+            end
+            local valid = true
+            for i = 1,n,9 do
+                local x,y,w,h,u,v,uw,uh,col = flat[i],flat[i+1],flat[i+2],flat[i+3],flat[i+4],
+                                               flat[i+5],flat[i+6],flat[i+7],flat[i+8]
+                if type(x)~="number" or type(y)~="number" or type(w)~="number" or type(h)~="number"
+                   or type(u)~="number" or type(v)~="number" or type(uw)~="number" or type(uh)~="number"
+                   or type(col)~="number" or not (col>=0 and col<=4294967295) then valid=false; break end
+                glyph_buf[i-1],glyph_buf[i],glyph_buf[i+1],glyph_buf[i+2] = x,y,w,h
+                glyph_buf[i+3],glyph_buf[i+4],glyph_buf[i+5],glyph_buf[i+6],glyph_buf[i+7] = u,v,uw,uh,col
+            end
+            local done = valid and submit(eng,owner,image,layer,z,n) ~= 0
+            copying = false
+            if done then return end
+        end
+    end
+    return glyph_slow(...)
+end
+local function draw(...)
+    local self,layer,z,first,count = ...
+    if type(self)=="userdata" and type(layer)=="number" and type(z)=="number" then
+        local n = select("#",...)
+        if n==3 and emit(eng,owner,self,layer,z,1,0,1)~=0 then return end
+        if n==5 then
+            if type(first)=="number" and type(count)=="number" and emit(eng,owner,self,layer,z,first,count,0)~=0 then return end
+        end
+    end
+    return draw_slow(...)
+end
+return glyphs,draw
+)lua";
+        if (luaL_loadbuffer(L, factory, sizeof(factory)-1, "=[wag.draw.transfer]"))
+            wag::fail_internal(lua_tostring(L, -1));
+        lua_insert(L, -3);
+        lua_pushvalue(L, ffi_index);
+        lua_pushlightuserdata(L, &eng);
+        lua_pushlightuserdata(L, &st.transfers());
+        lua_pushlightuserdata(L, &st.transfers().view);
+        lua_pushlightuserdata(L, reinterpret_cast<void*>(&wag_fast_prepare_glyphs));
+        lua_pushlightuserdata(L, reinterpret_cast<void*>(&wag_fast_commit_glyphs));
+        lua_pushlightuserdata(L, reinterpret_cast<void*>(&wag_fast_instance_draw));
+        lua_call(L, 9, 2);
     }
-    lua_pop(L, 1);
+    const int glyph_fn = lua_gettop(L) - 1;
+    luaL_newmetatable(L, instance_batch_type);
+    lua_newtable(L);
+    WAG_SET_FN(L, set_positions_f32);
+#if defined(LUA_RAWF32)
+    lua_pushbatchffi(L, l_set_positions_u32, fast_batch_update<0>, &st.transfers(), instance_batch_type, column_type);
+    lua_setfield(L, -2, "set_positions_u32");
+    lua_pushbatchffi(L, instance_update<false>, fast_batch_update<2>, &st.transfers(), instance_batch_type, nullptr);
+    lua_setfield(L, -2, "set_positions");
+    lua_pushbatchffi(L, instance_update<true>, fast_batch_update<4>, &st.transfers(), instance_batch_type, nullptr);
+    lua_setfield(L, -2, "set_regions");
+#else
+    WAG_SET_FN(L, set_positions_u32);
+    lua_pushcfunction(L, instance_update<false>); lua_setfield(L, -2, "set_positions");
+    lua_pushcfunction(L, instance_update<true>); lua_setfield(L, -2, "set_regions");
+#endif
+    lua_pushvalue(L, glyph_fn+1); lua_setfield(L, -2, "draw");
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, l_instance_gc); lua_setfield(L, -2, "__gc");
+    lua_pushstring(L, instance_batch_type); lua_setfield(L, -2, "__metatable");
+    lua_settop(L, glyph_fn);
+    lua_setfield(L, -2, "draw_glyphs");
     WAG_SET_FN(L, new_instance_batch);
-    (lua_pushcclosure(L, (&l_draw_image), 0), lua_setfield(L, -2, "draw_image"));
+    lua_pushlightuserdata(L, &eng);
+    lua_pushcclosure(L, &l_draw_image, 1);
+    if (st.jit_enabled()) {
+        constexpr char kFastDrawFactory[] = R"lua(
+local ffi, eng_ptr, fn7, fn11, fallback = ...
+local fast7 = ffi.cast("int (*)(void*, double, double, double, double, double, double, double)", fn7)
+local fast11 = ffi.cast("int (*)(void*, double, double, double, double, double, double, double, double, double, double, double)", fn11)
+-- This conversion must happen before recording the render loop.
+eng_ptr = ffi.cast("void*", eng_ptr)
+local select, type = select, type
+return function(...)
+    local n = select("#", ...)
+    if n == 7 then
+        local image, layer, z, x, y, w, h = ...
+        if type(image) == "number" and type(layer) == "number"
+           and type(z) == "number" and type(x) == "number"
+           and type(y) == "number" and type(w) == "number"
+           and type(h) == "number"
+           and fast7(eng_ptr, image, layer, z, x, y, w, h) ~= 0 then
+            return
+        end
+    elseif n == 11 then
+        local image, layer, z, x, y, w, h, u, v, uw, uh = ...
+        if type(image) == "number" and type(layer) == "number"
+           and type(z) == "number" and type(x) == "number"
+           and type(y) == "number" and type(w) == "number" and type(h) == "number"
+           and type(u) == "number" and type(v) == "number"
+           and type(uw) == "number" and type(uh) == "number"
+           and fast11(eng_ptr, image, layer, z, x, y, w, h, u, v, uw, uh) ~= 0 then
+            return
+        end
+    end
+    return fallback(...)
+end
+)lua";
+        if (luaL_loadbuffer(L, kFastDrawFactory, sizeof(kFastDrawFactory) - 1,
+                            "=[wag.draw.draw_image]") != 0) {
+            wag::fail_internal(lua_tostring(L, -1));
+        }
+        lua_pushvalue(L, ffi_index);
+        lua_pushlightuserdata(L, &eng);
+        lua_pushlightuserdata(L, reinterpret_cast<void*>(&wag_fast_draw_image7));
+        lua_pushlightuserdata(L, reinterpret_cast<void*>(&wag_fast_draw_image11));
+        lua_pushvalue(L, -6);
+        lua_call(L, 5, 1);
+        lua_replace(L, -2);
+
+    }
+    lua_setfield(L, -2, "draw_image");
  // 四任意点（纯位置版）：draw_vertices 的扁平糖，与 draw_image 共用 collect_quad
     (lua_pushcclosure(L, (&l_draw_quad), 0), lua_setfield(L, -2, "draw_quad"));
  // 文字提交原语（2026-11-16，）：扁平平元数组，每图元 9 个数。
-    (lua_pushcclosure(L, (&l_draw_glyphs), 0), lua_setfield(L, -2, "draw_glyphs"));
     (lua_pushcclosure(L, (&l_draw_vertices), 0), lua_setfield(L, -2, "draw_vertices"));
+    lua_pushcfunction(L, l_draw_shader_box);
+    if (st.jit_enabled() && ffi_index != 0) {
+        constexpr char factory[] = R"lua(
+local ffi, eng, fn, fallback = ...
+eng = ffi.cast("void*", eng)
+local fast = ffi.cast("int (*)(void*, double, double, double, double, double, double, double, int, double, double, double, double)", fn)
+local type, getmetatable = type, getmetatable
+return function(...)
+    local shader, x, y, w, h, layer, z, params = ...
+    if type(shader) == "number" and type(x) == "number" and type(y) == "number"
+       and type(w) == "number" and type(h) == "number"
+       and type(layer) == "number" and type(z) == "number" then
+        if params == nil then
+            if fast(eng, shader, x, y, w, h, layer, z, 0, 0, 0, 0, 0) ~= 0 then return end
+        elseif type(params) == "table" and getmetatable(params) == nil then
+            local a, b, c, d = params[1], params[2], params[3], params[4]
+            if type(a) == "number" and type(b) == "number"
+               and type(c) == "number" and type(d) == "number"
+               and fast(eng, shader, x, y, w, h, layer, z, 1, a, b, c, d) ~= 0 then return end
+        end
+    end
+    return fallback(...)
+end
+)lua";
+        if (luaL_loadbuffer(L, factory, sizeof(factory) - 1, "=[wag.draw.draw_shader_box]") != 0) {
+            wag::fail_internal(lua_tostring(L, -1));
+        }
+        lua_pushvalue(L, ffi_index);
+        lua_pushlightuserdata(L, &eng);
+        lua_pushlightuserdata(L, reinterpret_cast<void*>(&wag_fast_draw_shader_box));
+        lua_pushvalue(L, -5);
+        lua_call(L, 4, 1);
+        lua_replace(L, -2);
+    }
+    lua_setfield(L, -2, "draw_shader_box");
 
     (lua_pushcclosure(L, (&l_draw_set_state), 0), lua_setfield(L, -2, "set_state"));
     (lua_pushcclosure(L, (&l_draw_get_state), 0), lua_setfield(L, -2, "get_state"));
@@ -4818,11 +5709,32 @@ void register_primitives(state& st, wag::engine& eng) {
      lua_setfield(L, -2, "register_class"));
     (lua_pushcclosure(L, (&l_container_spawn), 0),
      lua_setfield(L, -2, "spawn"));
-    (lua_pushcclosure(L, (&l_container_write), 0),
-     lua_setfield(L, -2, "write"));
+#if defined(LUA_CONTAINER)
+    register_container_rows(L, st.objects());
+    const lua_ContainerOp spawn{&eng, l_container_spawn_object, wag_fast_container_spawn_object,
+                               nullptr, nullptr, nullptr};
+    const lua_ContainerOp write{&eng, l_container_write, nullptr, wag_fast_container_write,
+                               nullptr, wag_fast_container_pose};
+    const lua_ContainerOp kill{&eng, l_container_kill, nullptr, nullptr, wag_fast_container_kill, nullptr};
+    lua_pushcontainer(L, &spawn, 0);
+#else
+    lua_pushcfunction(L, l_container_spawn_object);
+#endif
+    lua_setfield(L, -2, "spawn_object");
+    for (const char* key : write_keys) lua_pushstring(L, key);
+#if defined(LUA_CONTAINER)
+    lua_pushcontainer(L, &write, std::size(write_keys));
+#else
+    lua_pushcclosure(L, l_container_write, std::size(write_keys));
+#endif
+    lua_setfield(L, -2, "write");
     WAG_SET_FN_AS(L, container_write_positions, "write_positions");
-    (lua_pushcclosure(L, (&l_container_kill), 0),
-     lua_setfield(L, -2, "kill"));
+#if defined(LUA_CONTAINER)
+    lua_pushcontainer(L, &kill, 0);
+#else
+    lua_pushcfunction(L, l_container_kill);
+#endif
+    lua_setfield(L, -2, "kill");
     (lua_pushcclosure(L, (&l_container_alive), 0),
      lua_setfield(L, -2, "alive"));
     (lua_pushcclosure(L, (&l_container_count_live), 0),
@@ -4841,8 +5753,99 @@ void register_primitives(state& st, wag::engine& eng) {
      lua_setfield(L, -2, "set_hit"));
     (lua_pushcclosure(L, (&l_container_replace), 0),
      lua_setfield(L, -2, "replace"));
-    (lua_pushcclosure(L, (&l_container_write_batch), 0),
-     lua_setfield(L, -2, "write_batch"));
+    lua_pushcfunction(L, l_container_write_batch);
+    if (st.jit_enabled() && ffi_index != 0) {
+        constexpr int capacity = 1024 * 17;
+        auto* buffer = wag_ffi_container_write_batch_grow(&eng, capacity);
+        if (!buffer) wag::fail_internal("cannot allocate write_batch transfer buffer");
+        constexpr char factory[] = R"lua(
+local ffi, owner, grow, commit, initial, cap, fallback = ...
+local type, getmetatable, floor = type, getmetatable, math.floor
+owner = ffi.cast("void*", owner)
+grow = ffi.cast("double* (*)(void*, int)", grow)
+commit = ffi.cast("int (*)(void*, uint32_t, int)", commit)
+local buf = ffi.cast("double*", initial)
+-- A nested write must use the C path's private row while this buffer is in use.
+local copying = false
+return function(pool, n, flat)
+    if copying or type(pool) ~= "number" or not (pool >= 0 and pool <= 4294967295 and floor(pool) == pool)
+        or type(n) ~= "number" or not (n >= 0 and n <= 126322567 and floor(n) == n)
+        or type(flat) ~= "table" or getmetatable(flat) ~= nil then
+        return fallback(pool, n, flat)
+    end
+    local need = n * 17
+    if #flat < need then return fallback(pool, n, flat) end
+    copying = true
+    if need > cap then
+        local fresh = grow(owner, need)
+        if fresh == nil then
+            copying = false
+            return fallback(pool, n, flat)
+        end
+        buf, cap = fresh, need
+    end
+    for i = 1, need do
+        local v = flat[i]
+        if type(v) ~= "number" then
+            v = nil
+            copying = false
+            return fallback(pool, n, flat)
+        end
+        buf[i - 1] = v
+    end
+    local done = commit(owner, pool, n) ~= 0
+    copying = false
+    if done then return end
+    return fallback(pool, n, flat)
+end
+)lua";
+        const int fallback = lua_gettop(L);
+        if (luaL_loadbuffer(L, factory, sizeof(factory) - 1, "=[wag.container.write_batch]") != 0) {
+            wag::fail_internal(lua_tostring(L, -1));
+        }
+        lua_pushvalue(L, ffi_index);
+        lua_pushlightuserdata(L, &eng);
+        lua_pushlightuserdata(L, reinterpret_cast<void*>(&wag_ffi_container_write_batch_grow));
+        lua_pushlightuserdata(L, reinterpret_cast<void*>(&wag_ffi_container_write_batch_commit));
+        lua_pushlightuserdata(L, buffer);
+        lua_pushinteger(L, capacity);
+        lua_pushvalue(L, fallback);
+        lua_call(L, 7, 1);
+        lua_replace(L, fallback);
+    }
+    lua_setfield(L, -2, "write_batch");
+    if (ffi_index != 0) {
+#if defined(LUA_RAWROWS)
+        constexpr char factory[] = R"lua(
+local ffi, owner, fn, bind, write_batch, new_pool = ...
+local publish = ffi.cast("int (*)(void*, uint32_t, int)", fn)
+owner = ffi.cast("void*", owner)
+return {bind=bind, write_batch=write_batch, new_pool=new_pool,
+        publish=function(pool, n) return publish(owner, pool, n) ~= 0 end}
+)lua";
+        const int container_index = lua_gettop(L);
+        if (luaL_loadbuffer(L, factory, sizeof(factory) - 1, "=[object publish]") != 0)
+            wag::fail_internal(lua_tostring(L, -1));
+        lua_pushvalue(L, ffi_index);
+        lua_pushlightuserdata(L, &eng);
+        lua_pushlightuserdata(L, reinterpret_cast<void*>(&try_publish_objects));
+        lua_pushcfunction(L, bind_object_list);
+        lua_getfield(L, container_index, "write_batch");
+        lua_getfield(L, container_index, "new_pool");
+        lua_call(L, 6, 1);
+        lua_setglobal(L, "__wag_object_publish");
+#endif
+        lua_pushnil(L);
+        lua_setglobal(L, "ffi");
+        lua_getglobal(L, "package");
+        for (const char* field : {"loaded", "preload"}) {
+            lua_getfield(L, -1, field);
+            lua_pushnil(L);
+            lua_setfield(L, -2, "ffi");
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+    }
     lua_setfield(L, -2, "container");
 
  // wag.collide —— 碰撞原语（//）
@@ -4908,6 +5911,7 @@ void register_primitives(state& st, wag::engine& eng) {
     lua_setfield(L, -2, "input");
 
     lua_settop(L, -(1)-1);
+    if (ffi_index != 0) lua_remove(L, ffi_index);
 
     log::record("script", "引擎原语已注册"
                 "（engine / space / time / log / fail / boot / draw / image / input）");

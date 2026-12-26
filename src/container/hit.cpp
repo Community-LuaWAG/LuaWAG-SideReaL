@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace wag::container {
 namespace {
@@ -29,6 +30,12 @@ struct point {
 
 [[nodiscard]] point center_of(const hit_entry& h, float x, float y,
                               float rot) noexcept {
+    if (h.ox == 0.0f && h.oy == 0.0f) {
+        return {x, y};
+    }
+    if (rot == 0.0f) {
+        return {x + h.ox, y + h.oy};
+    }
     const float c = std::cos(rot);
     const float s = std::sin(rot);
  // ox/oy 是局部偏移 ⇒ 旋转后再加到位置上（贴图尾部旋转后仍在尾部）
@@ -39,6 +46,9 @@ struct point {
 [[nodiscard]] point to_local(point p, point c, float rot) noexcept {
     const float dx = p.x - c.x;
     const float dy = p.y - c.y;
+    if (rot == 0.0f) {
+        return {dx, dy};
+    }
     const float co = std::cos(rot);
     const float si = std::sin(rot);
     return {dx * co + dy * si, -dx * si + dy * co};
@@ -172,6 +182,20 @@ struct point {
     return circle_vs_rect(ce, std::max(e.a, e.b), cr, rrot, r.a, r.b);
 }
 
+[[nodiscard]] point rect_half_extents(const hit_entry& h, float rot) noexcept {
+    if (rot == 0.0f) {
+        return {std::fabs(h.a) * 0.5f, std::fabs(h.b) * 0.5f};
+    }
+    const float co = std::cos(rot);
+    const float si = std::sin(rot);
+    return {(std::fabs(h.a * co) + std::fabs(h.b * si)) * 0.5f,
+            (std::fabs(h.a * si) + std::fabs(h.b * co)) * 0.5f};
+}
+
+[[nodiscard]] bool square_in_normal_range(float x) noexcept {
+    return x == 0.0f || (x >= 0x1p-63f && x < 0x1p64f);
+}
+
 } // namespace
 
 float hit_center_x(const hit_entry& h, float x, float y, float rot) noexcept {
@@ -196,6 +220,17 @@ hit_aabb hit_world_aabb(const hit_entry& h, float x, float y,
  // 圆：AABB 与角度无关 ⇒ 跳过三角函数（的优化）
                 hx = h.a;
                 hy = h.b;
+            } else if (rot == 0.0f) {
+                hx = std::fabs(h.a);
+                hy = std::fabs(h.b);
+                // Retain the legacy grid footprint when squared radii underflow
+                // or overflow.
+                if (!square_in_normal_range(hx) || !square_in_normal_range(hy)) {
+                    const float a2 = h.a * h.a;
+                    const float b2 = h.b * h.b;
+                    hx = std::sqrt(a2 + b2 * 0.0f);
+                    hy = std::sqrt(a2 * 0.0f + b2);
+                }
             } else {
                 const float co = std::cos(rot);
                 const float si = std::sin(rot);
@@ -204,15 +239,36 @@ hit_aabb hit_world_aabb(const hit_entry& h, float x, float y,
             }
             break;
         case hit_kind::rect: {
-            const float co = std::cos(rot);
-            const float si = std::sin(rot);
-            hx = (std::fabs(h.a * co) + std::fabs(h.b * si)) * 0.5f;
-            hy = (std::fabs(h.a * si) + std::fabs(h.b * co)) * 0.5f;
+            const auto extents = rect_half_extents(h, rot);
+            hx = extents.x;
+            hy = extents.y;
             break;
         }
     }
 
     return {c.x - hx, c.y - hy, c.x + hx, c.y + hy};
+}
+
+hit_aabb hit_conservative_aabb(const hit_entry& h, float x, float y,
+                               float rot) noexcept {
+    const point c = center_of(h, x, y, rot);
+    point half{0.0f, 0.0f};
+    if (h.kind == hit_kind::rect) {
+        half = rect_half_extents(h, rot);
+    } else if (h.kind == hit_kind::ellipse) {
+        const float r = std::max(0.0f, std::max(h.a, h.b));
+        half = {r, r};
+    }
+    // Squared-distance overflow and non-finite SAT inputs can bypass
+    // separation in the narrow phase.
+    if (!std::isfinite(c.x) || !std::isfinite(c.y) ||
+        (h.kind == hit_kind::ellipse && half.x >= 0x1p64f)) {
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        return {-inf, -inf, inf, inf};
+    }
+    const float eps = 1.0e-3f + 1.0e-5f * std::max(std::fabs(c.x), std::fabs(c.y));
+    return {c.x - (half.x + eps), c.y - (half.y + eps),
+            c.x + (half.x + eps), c.y + (half.y + eps)};
 }
 
 bool hit_overlap(const hit_entry& a, float ax, float ay, float arot,

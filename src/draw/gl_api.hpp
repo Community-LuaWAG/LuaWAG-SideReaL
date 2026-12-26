@@ -137,6 +137,17 @@ struct gl_api {
                                           int_t width, int_t height,
                                           enum_t format, enum_t type,
                                           const void* pixels);
+    using pfn_tex_image_3d = void (*)(enum_t target, int_t level,
+                                      int_t internal_format, int_t width,
+                                      int_t height, int_t depth, int_t border,
+                                      enum_t format, enum_t type,
+                                      const void* pixels);
+    using pfn_tex_sub_image_3d = void (*)(enum_t target, int_t level,
+                                          int_t x_offset, int_t y_offset,
+                                          int_t z_offset, int_t width,
+                                          int_t height, int_t depth,
+                                          enum_t format, enum_t type,
+                                          const void* pixels);
     using pfn_tex_parameter_i = void (*)(enum_t target, enum_t pname, int_t param);
     using pfn_pixel_store_i = void (*)(enum_t pname, int_t param);
     using pfn_active_texture = void (*)(enum_t texture);
@@ -147,6 +158,10 @@ struct gl_api {
                                                 enum_t attachment,
                                                 enum_t textarget, uint_t texture,
                                                 int_t level);
+    using pfn_framebuffer_texture_layer = void (*)(enum_t target,
+                                                    enum_t attachment,
+                                                    uint_t texture, int_t level,
+                                                    int_t layer);
     using pfn_check_framebuffer_status = enum_t (*)(enum_t target);
     using pfn_delete_framebuffers = void (*)(int_t n, const uint_t* framebuffers);
     using pfn_blit_framebuffer = void (*)(int_t src_x0, int_t src_y0,
@@ -154,8 +169,14 @@ struct gl_api {
                                           int_t dst_x0, int_t dst_y0,
                                           int_t dst_x1, int_t dst_y1,
                                           enum_t mask, enum_t filter);
+    using pfn_copy_tex_sub_image_3d = void (*)(enum_t target, int_t level,
+                                                int_t x_offset, int_t y_offset,
+                                                int_t z_offset, int_t x, int_t y,
+                                                int_t width, int_t height);
 
     using pfn_draw_arrays = void (*)(enum_t mode, int_t first, int_t count);
+    using pfn_multi_draw_arrays = void (*)(enum_t mode, const int_t* first,
+                                           const int_t* counts, int_t draw_count);
     using pfn_draw_arrays_instanced = void (*)(enum_t mode, int_t first,
                                                int_t count, int_t instance_count);
     using pfn_vertex_attrib_divisor = void (*)(uint_t index, uint_t divisor);
@@ -182,6 +203,7 @@ struct gl_api {
     static constexpr enum_t link_status     = 0x8B82;  ///< GL_LINK_STATUS
     static constexpr enum_t array_buffer    = 0x8892;  ///< GL_ARRAY_BUFFER
     static constexpr enum_t element_array_buffer = 0x8893; ///< GL_ELEMENT_ARRAY_BUFFER
+    static constexpr enum_t texture_2d_array = 0x8C1A; ///< GL_TEXTURE_2D_ARRAY
     static constexpr enum_t unsigned_short = 0x1403;  ///< GL_UNSIGNED_SHORT（draw_elements 的索引类型）
     static constexpr enum_t framebuffer          = 0x8D40;  ///< GL_FRAMEBUFFER（读写双向）
     static constexpr enum_t read_framebuffer     = 0x8CA8;  ///< GL_READ_FRAMEBUFFER
@@ -293,6 +315,8 @@ struct gl_api {
     static pfn_get_error get_error;
     static pfn_tex_image_2d tex_image_2d;
     static pfn_tex_sub_image_2d tex_sub_image_2d;
+    static pfn_tex_image_3d tex_image_3d;
+    static pfn_tex_sub_image_3d tex_sub_image_3d;
     static pfn_tex_parameter_i tex_parameter_i;
     static pfn_pixel_store_i pixel_store_i;
     static pfn_active_texture active_texture;
@@ -301,12 +325,15 @@ struct gl_api {
     static pfn_gen_framebuffers gen_framebuffers;
     static pfn_bind_framebuffer bind_framebuffer;
     static pfn_framebuffer_texture_2d framebuffer_texture_2d;
+    static pfn_framebuffer_texture_layer framebuffer_texture_layer;
     static pfn_check_framebuffer_status check_framebuffer_status;
     static pfn_delete_framebuffers delete_framebuffers;
     static pfn_blit_framebuffer blit_framebuffer;
+    static pfn_copy_tex_sub_image_3d copy_tex_sub_image_3d;
 
  // ---- 提交与混合 ----
     static pfn_draw_arrays draw_arrays;
+    static pfn_multi_draw_arrays multi_draw_arrays;
     static pfn_draw_arrays_instanced draw_arrays_instanced;
     static pfn_vertex_attrib_divisor vertex_attrib_divisor;
     static pfn_draw_elements draw_elements;

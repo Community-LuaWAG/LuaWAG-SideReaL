@@ -6,7 +6,7 @@
 --
 --  【为什么必须成对设置/清除】`shader` 是**持久的绘制状态**（与混合同性质）：
 --    设了不清 ⇒ 之后所有绘制都走这个着色器（症状：后面的东西全变成背景）。
---    ⇒ 本文件的每个绘制入口都在 `finally` 语义里清掉（用 pcall 保证异常也清）。
+--    默认矩形用单次原语提交；自定义顶点表走 pcall 配对清理。
 --
 --  【坐标语义（已定）】开了 shader ⇒ 顶点按**整帧像素**解释，不做世界变换。
 --    于是背景可以铺满整个窗口（含信箱黑边），而"只画在渲染盒内"要靠
@@ -81,6 +81,8 @@ end
 --  绘制
 -- -----------------------------------------------------------------------------
 
+local default_fullscreen_quad, default_box_quad = M.fullscreen_quad, M.box_quad
+
 -- 成对地设状态 → 画 → 清状态。异常也保证清（否则状态会粘住）。
 local function draw_with(handle, quad, layer, z, params)
     local ok, err = pcall(function()
@@ -103,11 +105,19 @@ end
 --- @param w,h    number     整帧像素尺寸（背景要铺满窗口就给窗口像素）
 --- @param params table|nil  4 个数的数组 → `u_params`（每次绘制）
 function M.draw_fullscreen(handle, w, h, params, layer, z)
+    if M.fullscreen_quad == default_fullscreen_quad then
+        wag.draw.draw_shader_box(handle, 0.0, 0.0, w, h, layer or M.layer.background, z or 0.0, params)
+        return
+    end
     draw_with(handle, M.fullscreen_quad(w, h), layer, z, params)
 end
 
 --- 画一个矩形区域的着色器。
 function M.draw_box(handle, x, y, w, h, params, layer, z)
+    if M.box_quad == default_box_quad then
+        wag.draw.draw_shader_box(handle, x, y, w, h, layer or M.layer.background, z or 0.0, params)
+        return
+    end
     draw_with(handle, M.box_quad(x, y, w, h), layer, z, params)
 end
 

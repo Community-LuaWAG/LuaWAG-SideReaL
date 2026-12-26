@@ -309,6 +309,8 @@ bool state::create() {    if (L_ != nullptr) {
     g_lua_for_raise = L_;
     wag::set_boundary_raiser(&raise_to_script);
     wag::script::install_trace(L_);
+    lua_pushcfunction(L_, &traceback_handler);
+    traceback_ref_ = luaL_ref(L_, LUA_REGISTRYINDEX);
 
  // 逐个装入已定的库。不用 luaL_openlibs —— 它会把**完整的 debug** 也装进来，
  // 而 debug 的折中版由 seal_environment 建立。
@@ -329,6 +331,30 @@ bool state::create() {    if (L_ != nullptr) {
     lua_pushcfunction(L_, luaopen_bit);       lua_call(L_, 0, 1); lua_pop(L_, 1);
 
     if (jit_enabled_) {
+#if defined(LUA_RAWROWS)
+        static constexpr lua_RowField fields[] = {
+            {"handle", offsetof(object_row, handle), LUA_ROW_UNSIGNED53, 0},
+            {"dead", 0, LUA_ROW_FALSY, 0},
+            {"x", offsetof(object_row, x), LUA_ROW_FLOAT, 0},
+            {"y", offsetof(object_row, y), LUA_ROW_FLOAT, 0},
+            {"vx", offsetof(object_row, vx), LUA_ROW_FLOAT, 0},
+            {"vy", offsetof(object_row, vy), LUA_ROW_FLOAT, 0},
+            {"rot", offsetof(object_row, rot), LUA_ROW_FLOAT, 0},
+            {"sx", offsetof(object_row, sx), LUA_ROW_FLOAT, 0},
+            {"sy", offsetof(object_row, sy), LUA_ROW_FLOAT, 0},
+            {"z", offsetof(object_row, z), LUA_ROW_FLOAT, 0},
+            {"rgba", offsetof(object_row, rgba), LUA_ROW_U32, 0},
+            {"frame", offsetof(object_row, frame), LUA_ROW_U16, 0},
+            {"blend", offsetof(object_row, blend), LUA_ROW_U8, 7},
+            {"motion", offsetof(object_row, motion), LUA_ROW_U8, 255},
+            {"visible", offsetof(object_row, visible), LUA_ROW_FALSE_ONLY, 0},
+            {"layer", offsetof(object_row, layer), LUA_ROW_SIGNED53, 0},
+            {"vcolor", offsetof(object_row, vcolor), LUA_ROW_U8, 3},
+            {"tex_alpha", offsetof(object_row, tex_alpha), LUA_ROW_U8, 1},
+        };
+        objects_.schema = lua_rowschema(L_, fields, std::size(fields));
+        luaL_ref(L_, LUA_REGISTRYINDEX);
+#endif
         // luaopen_jit initializes CPU-specific flags, optimizer parameters and hot counters.
         // Keep its control library private to startup, before loading game code.
         lua_pushcfunction(L_, luaopen_jit);
@@ -380,14 +406,21 @@ void state::destroy() {
     wag::script::detach_trace();
     g_lua_for_raise = nullptr;
 
- //：分派器是唯一允许持有的 Lua 引用；关闭前必须 unref。
+    if (hook_cache_ref_ >= 0) {
+        luaL_unref(L_, LUA_REGISTRYINDEX, hook_cache_ref_);
+        hook_cache_ref_ = -1;
+    }
     if (dispatcher_ref_ >= 0) {
         luaL_unref(L_, LUA_REGISTRYINDEX, dispatcher_ref_);
         dispatcher_ref_ = -1;
     }
+    luaL_unref(L_, LUA_REGISTRYINDEX, traceback_ref_);
+    traceback_ref_ = -1;
  // lua_close 会触发所有未回收 userdata 的 __gc，所以它必须在引擎资源仍然
  // 存在的时候调用（或在此之前先跑一次显式 GC，见关闭序列第 3 步）。
     lua_close(L_);
+    batch_buffer_.reset();
+    objects_ = {};
 #endif
 
     L_ = nullptr;
@@ -444,14 +477,18 @@ bool state::call_collision(int ref, const std::uint64_t* flat, std::size_t n,
         return false;
     }
     const int base = lua_gettop(L_);
-    lua_pushcfunction(L_, &traceback_handler);
+    lua_rawgeti(L_, LUA_REGISTRYINDEX, traceback_ref_);
     const int trace_index = lua_gettop(L_);
     lua_rawgeti(L_, LUA_REGISTRYINDEX, ref);
+#if defined(LUA_CONTAINER)
+    lua_pushu53array(L_, flat, static_cast<int>(n));
+#else
     lua_createtable(L_, static_cast<int>(n), 0);
     for (std::size_t i = 0; i < n; ++i) {
         lua_pushinteger(L_, static_cast<lua_Integer>(flat[i]));
         lua_rawseti(L_, -2, static_cast<int>(i + 1));
     }
+#endif
  // 【E8 记账】碰撞回调里也可能触到边界错误
     wag::hand_back_scope hand_back;
     begin_trace("script.collision_error", "on_collision", "collision");
@@ -497,6 +534,7 @@ void state::unref(int ref) noexcept {
 //
 // 【为什么不用 luaL_loadfile】见 do_file 里的说明：它会拿路径当 chunk 名。
 // -----------------------------------------------------------------------------
+#if defined(WAG_HAVE_LUAJIT)
 namespace {
 
 bool read_whole_file(const char* path, std::string& out) {
@@ -526,6 +564,7 @@ bool read_whole_file(const char* path, std::string& out) {
 }
 
 } // namespace
+#endif
 
 
 bool state::do_file(const char* path) {
@@ -693,6 +732,12 @@ void seal_environment(state& st) {
 // 步骤 0 与自检
 // =============================================================================
 
+#if defined(WAG_HAVE_LUAJIT)
+bool is_noop_hook_fn(int (*fn)(lua_State*)) noexcept {
+    return fn == &lua_hook_noop;
+}
+#endif
+
 void install_hook_noops(state& st) {
     if (!st.is_created()) {
         wag::fail_internal("预置钩子槽时脚本状态尚未建立");
@@ -716,6 +761,7 @@ void install_hook_noops(state& st) {
         lua_pushcfunction(L, lua_hook_noop);
         lua_setfield(L, -2, all_hook_names()[i]);
     }
+    st.cache_hooks_(lua_gettop(L));
     lua_setfield(L, -2, "hook");
 
     lua_pop(L, 1); // 弹掉 wag

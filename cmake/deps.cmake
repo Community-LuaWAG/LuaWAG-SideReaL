@@ -53,11 +53,21 @@ else()
     #   ⇒ 源码里写的是 #include <luajit-2.1/lua.h>，用版本目录钉死身份。
     #     下面那条 include 路径是为了让 luaconf.h / lualib.h 等同目录的头
     #     也能被找到。
-    find_path(WAG_LUAJIT_INCLUDE_DIR
-        NAMES luajit-2.1/lua.h
-        PATHS ${CMAKE_PREFIX_PATH})
-    find_library(WAG_LUAJIT_LIBRARY
-        NAMES luajit-5.1 libluajit-5.1)
+    set(WAG_LUAJIT_PREFIX "" CACHE PATH "Use a specific LuaJIT installation")
+    if(NOT "${WAG_LUAJIT_PREFIX}" STREQUAL "${_WAG_LAST_LUAJIT_PREFIX}")
+        unset(WAG_LUAJIT_INCLUDE_DIR CACHE)
+        unset(WAG_LUAJIT_LIBRARY CACHE)
+        set(_WAG_LAST_LUAJIT_PREFIX "${WAG_LUAJIT_PREFIX}" CACHE INTERNAL "LuaJIT search prefix")
+    endif()
+    if(WAG_LUAJIT_PREFIX)
+        find_path(WAG_LUAJIT_INCLUDE_DIR luajit-2.1/lua.h
+            PATHS "${WAG_LUAJIT_PREFIX}/include" NO_DEFAULT_PATH REQUIRED)
+        find_library(WAG_LUAJIT_LIBRARY NAMES luajit-5.1 libluajit-5.1
+            PATHS "${WAG_LUAJIT_PREFIX}/lib" NO_DEFAULT_PATH REQUIRED)
+    else()
+        find_path(WAG_LUAJIT_INCLUDE_DIR luajit-2.1/lua.h PATHS ${CMAKE_PREFIX_PATH})
+        find_library(WAG_LUAJIT_LIBRARY NAMES luajit-5.1 libluajit-5.1)
+    endif()
 
     if(NOT WAG_LUAJIT_INCLUDE_DIR OR NOT WAG_LUAJIT_LIBRARY)
         message(FATAL_ERROR
@@ -68,7 +78,7 @@ else()
 
     add_library(wag_luajit INTERFACE)
     target_include_directories(wag_luajit INTERFACE
-        ${WAG_LUAJIT_INCLUDE_DIR}/luajit-2.1)
+        ${WAG_LUAJIT_INCLUDE_DIR} ${WAG_LUAJIT_INCLUDE_DIR}/luajit-2.1)
     target_link_libraries(wag_luajit INTERFACE ${WAG_LUAJIT_LIBRARY})
     target_compile_definitions(wag_luajit INTERFACE WAG_HAVE_LUAJIT=1)
 

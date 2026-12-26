@@ -11,22 +11,13 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <limits>
 #include <string>
 
 namespace wag::container {
-namespace {
-
-/// 单个 AABB 覆盖的格子上限。
-/// 【为什么要有】格子尺寸给得过小时，一个 AABB 会覆盖成百上千格，
-///   items_ 会爆炸；这是"格子尺寸配错了"，属于引擎内部配置错误，直接 L3。
-constexpr std::int64_t max_cells_per_item = 4096;
-
-} // namespace
 
 uniform_grid::uniform_grid(float cell_size) : cell_(cell_size) {
-    if (!(cell_ > 0.0f)) {
+    if (!(cell_ > 0.0f) || !std::isfinite(cell_)) {
         fail_internal("均匀网格：格子尺寸必须是正数，got " +
                       std::to_string(cell_size));
     }
@@ -36,29 +27,12 @@ void uniform_grid::clear() noexcept {
     items_.clear();
 }
 
-void uniform_grid::insert(std::uint32_t id, const hit_aabb& box, std::uint8_t group) {
-    const std::int32_t c0x = static_cast<std::int32_t>(std::floor(box.min_x / cell_));
-    const std::int32_t c0y = static_cast<std::int32_t>(std::floor(box.min_y / cell_));
-    const std::int32_t c1x = static_cast<std::int32_t>(std::floor(box.max_x / cell_));
-    const std::int32_t c1y = static_cast<std::int32_t>(std::floor(box.max_y / cell_));
-
-    const std::int64_t nx = static_cast<std::int64_t>(c1x) - c0x + 1;
-    const std::int64_t ny = static_cast<std::int64_t>(c1y) - c0y + 1;
-    if (nx <= 0 || ny <= 0) return;
-    if (nx > max_cells_per_item || ny > max_cells_per_item || nx * ny > max_cells_per_item) {
-        const auto count = nx <= std::numeric_limits<std::int64_t>::max() / ny
-            ? std::to_string(nx * ny) : std::to_string(nx) + " × " + std::to_string(ny);
-        fail_internal("均匀网格：一个 AABB 覆盖了 " + count +
-                      " 个格子（上限 4096）—— 格子尺寸 " +
-                      std::to_string(cell_) + " 配得过小");
-    }
-
-    for (std::int32_t cy = c0y; cy <= c1y; ++cy) {
-        for (std::int32_t cx = c0x; cx <= c1x; ++cx) {
-            const auto starts = static_cast<std::uint8_t>((cx == c0x) + 2 * (cy == c0y));
-            items_.push_back(item{cx, cy, id, group, starts});
-        }
-    }
+[[noreturn]] void uniform_grid::fail_cell_limit(std::int64_t nx, std::int64_t ny, float cell) {
+    const auto count = nx <= std::numeric_limits<std::int64_t>::max() / ny
+        ? std::to_string(nx * ny) : std::to_string(nx) + " × " + std::to_string(ny);
+    fail_internal("均匀网格：一个 AABB 覆盖了 " + count +
+                  " 个格子（上限 4096）—— 格子尺寸 " +
+                  std::to_string(cell) + " 配得过小");
 }
 
 void uniform_grid::sort_cells() {
@@ -147,17 +121,13 @@ std::uint64_t uniform_grid::group_pairs(std::uint8_t group_a, std::uint8_t group
     std::uint64_t total = 0;
     for (auto first = items_.begin(); first != items_.end();) {
         auto end = first;
-        std::array<std::uint64_t, 4> starts{};
+        cell_starts starts{};
         do {
             ++starts[end->starts];
             ++end;
         } while (end != items_.end() && end->cx == first->cx && end->cy == first->cy);
 
-        // 每对矩形只在交集的首列、首行计一次。这个格子里，要么某一方同时
-        // 在两轴起始，要么一方只在 x 起始而另一方只在 y 起始。
-        const auto both = starts[3];
-        const auto count = static_cast<std::uint64_t>(end - first);
-        total += both * (2 * count - both - 1) / 2 + starts[1] * starts[2];
+        total += cell_unique_pairs(starts);
 
         const auto a_end = std::partition(first, end,
             [group_a](const item& entry) { return entry.group == group_a; });

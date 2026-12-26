@@ -12,7 +12,7 @@
 // · `call_hook`：取 `wag.hook[name]` → 压实参表 → `lua_pcall`（1 参 0 返回）
 // · 槽不是函数 ⇒ `fail_internal`（L3：白名单与表不一致 = 引擎完整性损坏）
 // · 脚本抛错 ⇒ `fail_script`（L2：记日志 + 通知，帧结构继续）
-// · 栈纪律：压 4 弹 2（`lua_pcall` 自己弹函数与实参）。
+// · 栈纪律：调用后弹出缓存表、钩子表与错误处理函数。
 //
 // 事件与焦点由输入采样/帧结构写入 `frame_info`：
 //   `event` 是本帧事件数组，没有事件时为 nil；
@@ -28,14 +28,13 @@
 #include "script/state.hpp"
 #include "script/trace.hpp"
 
-#include <cstring>
+#include <string>
 
 // 同 state.cpp：写 luajit-2.1/ 版本目录以钉死身份（系统里还有一份 Lua 5.5 的 lua.h）。
 #if defined(WAG_HAVE_LUAJIT)
 extern "C" {
 #include <lua.h>
 #include <lauxlib.h>
-#include <string>
 }
 #endif
 
@@ -82,6 +81,17 @@ static_assert(sizeof(kHookNames) / sizeof(kHookNames[0]) == hook_count,
 
 #if defined(WAG_HAVE_LUAJIT)
 namespace {
+
+enum hook_cache_slot : int {
+    first_hook_key = 1,
+    hook_table_slot = first_hook_key + hook_count,
+    traceback_slot,
+    dtg_key,
+    frame_key,
+    dragging_key,
+    has_focus_key,
+    event_key,
+};
 
 /// 把一帧的信息压成一张表 —— 钩子的唯一实参。
 /// 只放脚本该知道的量，不放引擎内部状态（休眠标志、DPI 等）。
@@ -191,25 +201,31 @@ void push_one_input_event(lua_State* L, const platform::input_event& ev) {
 
 } // namespace
 
-void push_frame_info_table(lua_State* L, const frame_info& info) {
-    lua_createtable(L, 0, 5);
+void push_frame_info_table(lua_State* L, int cache, const frame_info& info) {
+    const bool has_events = info.events != nullptr && !info.events->empty();
+    lua_createtable(L, 0, has_events ? 5 : 4);
 
+    lua_rawgeti(L, cache, dtg_key);
     lua_pushnumber(L, info.dtg);
-    lua_setfield(L, -2, "dtg");
+    lua_rawset(L, -3);
 
+    lua_rawgeti(L, cache, frame_key);
     lua_pushnumber(L, static_cast<lua_Number>(info.frame));
-    lua_setfield(L, -2, "frame");
+    lua_rawset(L, -3);
 
  // 拖拽状态（2026-11-15）：本帧常量，移动与缩放都算。
+    lua_rawgeti(L, cache, dragging_key);
     lua_pushboolean(L, info.dragging ? 1 : 0);
-    lua_setfield(L, -2, "dragging");
+    lua_rawset(L, -3);
 
  // 焦点（2026-11-16）：阶段 1 定格的真实值（以前写死 false）。
+    lua_rawgeti(L, cache, has_focus_key);
     lua_pushboolean(L, info.has_focus ? 1 : 0);
-    lua_setfield(L, -2, "has_focus");
+    lua_rawset(L, -3);
 
  // 事件批次（2026-11-16）：数组；没有事件 ⇒ nil（"没有"与"空表"要能区分）。
-    if (info.events != nullptr && !info.events->empty()) {
+    if (has_events) {
+        lua_rawgeti(L, cache, event_key);
         lua_createtable(L, static_cast<int>(info.events->size()), 0);
         int i = 1;
         for (const auto& ev : *info.events) {
@@ -217,14 +233,32 @@ void push_frame_info_table(lua_State* L, const frame_info& info) {
             lua_rawseti(L, -2, i);
             ++i;
         }
-        lua_setfield(L, -2, "event");
-    } else {
-        lua_pushnil(L);
-        lua_setfield(L, -2, "event");
+        lua_rawset(L, -3);
     }
 }
 
 } // namespace
+
+void state::cache_hooks_(int hook_table) {
+    lua_createtable(L_, event_key, 0);
+    for (int i = 0; i < static_cast<int>(hook_count); ++i) {
+        lua_pushstring(L_, kHookNames[i]);
+        lua_rawseti(L_, -2, first_hook_key + i);
+    }
+    lua_pushvalue(L_, hook_table);
+    lua_rawseti(L_, -2, hook_table_slot);
+    lua_pushcfunction(L_, &traceback_handler);
+    lua_rawseti(L_, -2, traceback_slot);
+
+    const char* const fields[] = {"dtg", "frame", "dragging", "has_focus", "event"};
+    static_assert(sizeof(fields) / sizeof(fields[0]) == event_key - dtg_key + 1);
+    for (int i = dtg_key; i <= event_key; ++i) {
+        lua_pushstring(L_, fields[i - dtg_key]);
+        lua_rawseti(L_, -2, i);
+    }
+    unref(hook_cache_ref_);
+    hook_cache_ref_ = luaL_ref(L_, LUA_REGISTRYINDEX);
+}
 #endif
 
 const char* hook_name(hook h) noexcept {
@@ -275,19 +309,20 @@ frame_info make_frame_info(const time::frame_state& fs) noexcept {
 // 调用点
 // =============================================================================
 
+#if defined(WAG_HAVE_LUAJIT)
 namespace {
 
-const char* hook_phase_name(const char* name) noexcept {
-    if (std::strcmp(name, "on_game_init") == 0) return "game_init";
-    if (std::strcmp(name, "on_game_exit") == 0) return "shutdown";
-    if (std::strcmp(name, "on_frame_ext") == 0) return "ext";
-    if (std::strcmp(name, "on_pause") == 0) return "pause";
-    if (std::strcmp(name, "on_resume") == 0) return "pause";
-    if (std::strcmp(name, "on_reload") == 0) return "reload";
-    return "frame";
+const char* hook_phase_name(hook h) noexcept {
+    switch (h) {
+    case hook::on_game_init: return "game_init";
+    case hook::on_game_exit: return "shutdown";
+    case hook::on_frame_ext: return "ext";
+    default: return "frame";
+    }
 }
 
 } // namespace
+#endif
 
 void call_hook(state& st, hook h, const time::frame_state& fs) {
 #if !defined(WAG_HAVE_LUAJIT)
@@ -307,41 +342,37 @@ void call_hook(state& st, hook h, const time::frame_state& fs) {
 
 #if defined(WAG_HAVE_LUAJIT)
     lua_State* L = st.raw();
+    const int key = static_cast<int>(h);
+    if (key >= static_cast<int>(hook_count)) {
+        wag::fail_internal(log::format("钩子槽不是函数", name));
+    }
 
-    lua_getglobal(L, "wag");
-    lua_getfield(L, -1, "hook");
-
-    // errfunc 必须在被调函数下面；它负责在栈回退前抓现场。
-    lua_pushcfunction(L, &traceback_handler);
-    const int trace_index = lua_gettop(L);
-
-    lua_getfield(L, -2, name);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, st.hook_cache_ref_);
+    const int cache = lua_gettop(L);
+    lua_rawgeti(L, cache, hook_table_slot);
+    lua_rawgeti(L, cache, first_hook_key + key);
+    lua_rawget(L, -2);
 
     if (!lua_isfunction(L, -1)) {
  // 白名单与表不一致 ⇒ 引擎内部完整性错误。信息里必须带上是哪个槽。
         wag::fail_internal(log::format("钩子槽不是函数", name));
     }
 
- // 实参是一个表（已定：实参以表传入）。
- //
- // 【栈形态的正确写法 —— 这一处是先前那个错误的根因】
- // lua_call / lua_pcall 要求：
- // 被调函数在 -(nargs+1) = **-2**
- // 实参从 -1 往上
- // ⇒ 也就是"**函数在下面、实参在它上面**"。
- //
- // 而 `lua_getfield(L, -1, name)` 取到槽之后，**函数已经在栈顶**，
- // 所以紧接着把实参压上去，形态就正好是 [.., func, info] ⇒ 够了。
- //
- // 先前我用 lua_insert(L, -2) / pushvalue+remove 把函数**顶到栈顶**，
- // 得到的却是 [.., info, func] ⇒ -2 变成了实参表 ⇒
- // Lua 从 -2 取到那个表 ⇒ "attempt to call a table value"。
-    push_frame_info_table(L, make_frame_info(fs));
+    if (lua_iscfunction(L, -1) && is_noop_hook_fn(lua_tocfunction(L, -1))) {
+        lua_pop(L, 3);
+        return;
+    }
+
+    // errfunc 必须在被调函数下面；它负责在栈回退前抓现场。
+    const int trace_index = lua_gettop(L);
+    lua_rawgeti(L, cache, traceback_slot);
+    lua_insert(L, trace_index);
+    push_frame_info_table(L, cache, make_frame_info(fs));
 
  // 【E8 记账】钩子是"引擎→脚本"最主要的落点：从这里进去之后，
  // 边界错误才抛得回脚本（`fail_boundary` 靠 error 的深度计数判断）。
     wag::hand_back_scope hand_back;
-    begin_trace("script.runtime_error", name, hook_phase_name(name));
+    begin_trace("script.runtime_error", name, hook_phase_name(h));
     if (lua_pcall(L, 1, 0, trace_index) != 0) {
  // 脚本错误 ⇒ L2：记日志 + 通知，然后继续推进帧结构。
  // "带错继续"指的是继续帧结构，不是继续那个出错的调用。
@@ -362,7 +393,7 @@ void call_hook(state& st, hook h, const time::frame_state& fs) {
     }
     end_trace();
 
- // 弹掉 wag、wag.hook、errfunc 三个值。
+ // 弹掉缓存表、wag.hook、errfunc 三个值。
     lua_pop(L, 3);
 #else
  // 【无依赖档】name 在这里补一次显式忽略（理由见函数开头那条注释）。

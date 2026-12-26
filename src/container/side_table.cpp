@@ -11,12 +11,26 @@
 
 #include "error/error.hpp"
 
+#include <algorithm>
 #include <string>
 
 namespace wag::container {
 
 container_side_table::container_side_table() {
     slot_.assign(pool_capacity, none);
+}
+
+bool container_side_table::reserve_for_add() noexcept {
+    if (entries_.size() < entries_.capacity()) return true;
+    try {
+        const std::size_t capacity = entries_.capacity();
+        const std::size_t next = capacity < 64 ? 64 :
+            std::min<std::size_t>(pool_capacity, capacity * 2);
+        entries_.reserve(next);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void container_side_table::add(std::uint32_t index, const hit_entry& e) {

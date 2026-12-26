@@ -113,6 +113,9 @@ if(WIN32 AND NOT WAG_NO_EXTERNAL_DEPS)
         get_filename_component(_wag_ucrt_root "${_wag_luajit_libdir}" DIRECTORY)
         if(EXISTS "${_wag_ucrt_root}/bin/lua51.dll")
             list(APPEND WAG_EXTRA_RUNTIME_DLLS "${_wag_ucrt_root}/bin/lua51.dll")
+            set_property(TARGET LuaWAG APPEND PROPERTY LINK_DEPENDS "${_wag_ucrt_root}/bin/lua51.dll")
+        elseif(WAG_LUAJIT_PREFIX)
+            message(FATAL_ERROR "Missing ${WAG_LUAJIT_PREFIX}/bin/lua51.dll")
         endif()
     endif()
 
@@ -133,6 +136,7 @@ if(WIN32)
                 -DWAG_DEST_DIR=$<TARGET_FILE_DIR:LuaWAG>
                 -DWAG_APP_DIR=$<TARGET_FILE_DIR:LuaWAG>
                 -DWAG_MINGW_BIN=${_wag_mingw_bin}
+                -DWAG_LUAJIT_DLL=${WAG_EXTRA_RUNTIME_DLLS}
                 -P ${CMAKE_SOURCE_DIR}/cmake/copy_runtime_closure.cmake
         COMMENT "补齐运行时依赖闭包（含 SDL3 的传递依赖）"
         VERBATIM)

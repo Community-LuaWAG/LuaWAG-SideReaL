@@ -233,7 +233,6 @@ void frame_pipeline::run_one_frame(engine& eng) {
     stage_main_logic(eng);
     WAG_SEAM_EXIT(main_logic);
 
-    std::optional<bool> blend_before_flush;
  // 阶段 7~10 属于渲染管线。
     if (!fs.pipeline_asleep) {
         WAG_SEAM_ENTER(render_begin);
@@ -256,7 +255,7 @@ void frame_pipeline::run_one_frame(engine& eng) {
  // 【接缝】end_frame 不是阶段，是阶段 9 之后的帧末 flush ⇒ 用 MARK，不新增阶段。
  // 把它塞进 12 阶段会污染"阶段 = 规格"这条（见 run_one_frame 顶部注释）。
         WAG_SEAM_MARK(0xE0F0u); // "end_frame 的 flush 即将发生"
-        eng.renderer().end_frame_(&blend_before_flush);
+        eng.renderer().end_frame();
 
  // 快照也在渲染管线内，但**不属于** 12 阶段里可跳过的那一段：
  // 它是阶段 10，仍在 if 内（休眠时跳过是规格）。
@@ -285,7 +284,7 @@ void frame_pipeline::run_one_frame(engine& eng) {
         }
 #endif
         WAG_SEAM_ENTER(present);
-        stage_present(eng, blend_before_flush);
+        stage_present(eng);
         WAG_SEAM_EXIT(present);
     }
 
@@ -1027,7 +1026,7 @@ void frame_pipeline::stage_render_begin(engine& eng) {
     geom.display_scale = fs.geom.display_scale;
     eng.renderer().set_render_space(eng.viewport().get_render());
     eng.renderer().begin_frame(eng.viewport().get_transform(),
-                               eng.viewport().get_viewport(), geom);
+                               eng.viewport().get_viewport(), geom, frame_due());
 
  // 【绘制相位门·开】从本阶段起允许收集绘制（场景阶段）；
  // 阶段 9 结束时关闸（见 stage_ext_render_and_finish）。
@@ -1124,7 +1123,7 @@ void frame_pipeline::stage_state_apply(engine& eng) {
 // 阶段 12：呈现
 // =============================================================================
 
-void frame_pipeline::stage_present(engine& eng, std::optional<bool> blend_before_flush) {
+void frame_pipeline::stage_present(engine& eng) {
  // 【必须在最后】
  // 它是唯一把结果送出去的阶段。任何在它之后做的事都没机会被看到。
  //
@@ -1133,7 +1132,7 @@ void frame_pipeline::stage_present(engine& eng, std::optional<bool> blend_before
  // 探针采样的是 staged 快照，而快照在阶段 10 拍摄。若探针在拍摄**之前**画，
  // 快照就会包含探针自己的输出 ⇒ 下一帧再采样它 ⇒ **正反馈**，几帧内烂成噪声。
  // ⇒ 放到快照之后：快照永远是"干净的场景"，探针只是最后覆盖上去的一层。
-    eng.renderer().present_frame_(blend_before_flush);
+    eng.renderer().present_frame();
     if (eng.renderer().snapshot_requested()) {
         eng.renderer().capture_staged_snapshot();
         eng.renderer().clear_snapshot_request();

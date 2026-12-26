@@ -1,0 +1,259 @@
+--- a/src/lua.h
++++ b/src/lua.h
+@@ -191,6 +191,16 @@
+                                      int count);
+ LUA_API int lua_rawrows(lua_State *L, int ref, int count, const lua_RowSchema *schema,
+                         const void *defaults, void *rows);
++
++/* Host-only. table is lua_topointer of a checked table. The upload
++** buffer is unpublished scratch. A NULL state forbids resizing on trace. */
++#define LUA_RAWU32 1
++typedef int (*lua_U32Fast)(void *, const void *);
++LUA_API int lua_rawu32_upload(const void *table, unsigned int *out, int count);
++LUA_API int lua_rawu32_download(lua_State *L, const void *table,
++                               const unsigned int *src, int count);
++LUA_API void lua_pushu32ffi(lua_State *L, lua_CFunction slow, lua_U32Fast fast,
++                           const char *firstmt, const char *secondmt);
+ 
+ LUA_API void  (lua_rawgeti) (lua_State *L, int idx, int n);
+ LUA_API void  (lua_createtable) (lua_State *L, int narr, int nrec);
+--- a/src/lj_api.c
++++ b/src/lj_api.c
+@@ -983,6 +983,161 @@
+   return 1;
+ }
+ 
++#include <immintrin.h>
++
++LJ_STATIC_ASSERT(LJ_GC64 && !LJ_DUALNUM);
++#define U32_AVX __attribute__((target("avx2")))
++/* GC64 itype is a signed shift by 47, compared as uint32_t. The threshold is
++** thus LJ_TISNUM << 15 in the high dword. movemask ignores low dwords. */
++static U32_AVX inline int u32_numbers(__m256d a, __m256d b)
++{
++  const __m256i limit = _mm256_set1_epi32((uint32_t)(LJ_TISNUM << 15)-1);
++  __m256i hi = _mm256_max_epu32(_mm256_castpd_si256(a), _mm256_castpd_si256(b));
++  __m256i ok = _mm256_cmpeq_epi32(_mm256_max_epu32(hi, limit), limit);
++  return _mm256_movemask_pd(_mm256_castsi256_pd(ok)) == 15;
++}
++
++static U32_AVX inline __m128i u32_pack(__m256d d)
++{
++  __m256d bias = _mm256_set1_pd(2147483648.0);
++  return _mm256_cvttpd_epi32(_mm256_sub_pd(d, bias));
++}
++
++static U32_AVX inline __m256d u32_expand(__m128i v)
++{
++  return _mm256_add_pd(_mm256_cvtepi32_pd(v), _mm256_set1_pd(2147483648.0));
++}
++
++static U32_AVX int u32_convert(const TValue *src, uint32_t *out, int n)
++{
++  const __m128i sign = _mm_set1_epi32(INT32_MIN);
++  int i = 0;
++  while (i < n && ((uintptr_t)(src+i) & 31)) {
++    double d;
++    if (!tvisnum(src+i)) return 0;
++    d = src[i].n;
++    if (!(d >= 0 && d <= UINT32_MAX) || (uint32_t)d != d) return 0;
++    out[i] = (uint32_t)d;
++    ++i;
++  }
++  /* Below 2^31 the signed conversion is exact after a round trip.
++  ** The unsigned high-word bound proves all lanes numeric first. Any
++  ** negative sign (including -0) or larger value takes the full path. */
++  for (; i <= n-16; i += 16) {
++    const __m256i limit = _mm256_set1_epi32(0x41dfffff);
++    __m256d a = _mm256_loadu_pd(&src[i].n);
++    __m256d b = _mm256_loadu_pd(&src[i+4].n);
++    __m256d c = _mm256_loadu_pd(&src[i+8].n);
++    __m256d d = _mm256_loadu_pd(&src[i+12].n);
++    __m256i hi = _mm256_max_epu32(
++      _mm256_max_epu32(_mm256_castpd_si256(a), _mm256_castpd_si256(b)),
++      _mm256_max_epu32(_mm256_castpd_si256(c), _mm256_castpd_si256(d)));
++    __m256i small = _mm256_cmpeq_epi32(_mm256_max_epu32(hi, limit), limit);
++    __m128i w, x, y, z;
++    __m256d ab, cd;
++    if (_mm256_movemask_pd(_mm256_castsi256_pd(small)) != 15) break;
++    if (out && i < n-256) __builtin_prefetch(out+i+256, 1, 3);
++    w = _mm256_cvttpd_epi32(a);
++    x = _mm256_cvttpd_epi32(b);
++    y = _mm256_cvttpd_epi32(c);
++    z = _mm256_cvttpd_epi32(d);
++    ab = _mm256_and_pd(_mm256_cmp_pd(_mm256_cvtepi32_pd(w), a, _CMP_EQ_OQ),
++                       _mm256_cmp_pd(_mm256_cvtepi32_pd(x), b, _CMP_EQ_OQ));
++    cd = _mm256_and_pd(_mm256_cmp_pd(_mm256_cvtepi32_pd(y), c, _CMP_EQ_OQ),
++                       _mm256_cmp_pd(_mm256_cvtepi32_pd(z), d, _CMP_EQ_OQ));
++    if (_mm256_movemask_pd(_mm256_and_pd(ab, cd)) != 15) return 0;
++    {
++      _mm_storeu_si128((__m128i *)(out+i), w);
++      _mm_storeu_si128((__m128i *)(out+i+4), x);
++      _mm_storeu_si128((__m128i *)(out+i+8), y);
++      _mm_storeu_si128((__m128i *)(out+i+12), z);
++    }
++  }
++  for (; i <= n-8; i += 8) {
++    __m256d a = _mm256_loadu_pd(&src[i].n);
++    __m256d b = _mm256_loadu_pd(&src[i+4].n);
++    __m128i x, y;
++    __m256d ok;
++    if (!u32_numbers(a, b)) return 0;
++    x = u32_pack(a);
++    y = u32_pack(b);
++    ok = _mm256_and_pd(_mm256_cmp_pd(u32_expand(x), a, _CMP_EQ_OQ),
++                       _mm256_cmp_pd(u32_expand(y), b, _CMP_EQ_OQ));
++    if (_mm256_movemask_pd(ok) != 15) return 0;
++    {
++      _mm_storeu_si128((__m128i *)(out+i), _mm_xor_si128(x, sign));
++      _mm_storeu_si128((__m128i *)(out+i+4), _mm_xor_si128(y, sign));
++    }
++  }
++  for (; i < n; i++) {
++    double d;
++    if (!tvisnum(src+i)) return 0;
++    d = src[i].n;
++    if (!(d >= 0 && d <= UINT32_MAX) || (uint32_t)d != d) return 0;
++    out[i] = (uint32_t)d;
++  }
++  return 1;
++}
++
++static U32_AVX void u32_unpack(TValue *dst, const uint32_t *src, int n)
++{
++  const __m128i sign = _mm_set1_epi32(INT32_MIN);
++  int i = 0;
++  while (i < n && ((uintptr_t)(dst+i) & 31)) {
++    dst[i].n = (double)src[i];
++    ++i;
++  }
++  #pragma GCC unroll 4
++  for (; i <= n-4; i += 4) {
++    __m128i v = _mm_loadu_si128((const __m128i *)(src+i));
++    _mm256_store_pd(&dst[i].n, u32_expand(_mm_xor_si128(v, sign)));
++  }
++  for (; i < n; i++) dst[i].n = (double)src[i];
++}
++
++LUA_API int lua_rawu32_upload(const void *table, uint32_t *out, int count)
++{
++  const GCtab *t = (const GCtab *)table;
++  if (gcref(t->metatable) || (MSize)count >= t->asize ||
++      !__builtin_cpu_supports("avx2")) return 0;
++  return u32_convert(arrayslot(t, 1), out, count);
++}
++
++LUA_API int lua_rawu32_download(lua_State *L, const void *table,
++                               const uint32_t *src, int count)
++{
++  GCtab *t = (GCtab *)table;
++  if (gcref(t->metatable) || !__builtin_cpu_supports("avx2")) return 0;
++  if ((MSize)count >= t->asize) {
++    if (!L) return 0;
++    lj_tab_reasize(L, t, (MSize)count);
++  }
++  u32_unpack(arrayslot(t, 1), src, count);
++  return 1;
++}
++
++/* The interpreter, including guard exits, always gets the diagnostic API. */
++int lj_u32_entry(lua_State *L)
++{
++  GCfunc *fn = curr_func(L);
++  return funcV(&fn->c.upvalue[0])->c.f(L);
++}
++
++LUA_API void lua_pushu32ffi(lua_State *L, lua_CFunction slow, lua_U32Fast fast,
++                           const char *firstmt, const char *secondmt)
++{
++  lua_pushcfunction(L, slow);
++  *(lua_U32Fast *)lua_newuserdata(L, sizeof(fast)) = fast;
++  luaL_getmetatable(L, firstmt);
++  if (secondmt) luaL_getmetatable(L, secondmt); else lua_pushnil(L);
++  lua_pushcclosure(L, lj_u32_entry, 4);
++}
++
++int lj_u32_xfer(lua_U32Fast fast, void *column, GCtab *table)
++{
++  return fast(column, table);
++}
++
+ LUA_API void lua_rawgeti(lua_State *L, int idx, int n)
+ {
+   cTValue *v, *t = index2adr(L, idx);
+--- a/src/lj_tab.h
++++ b/src/lj_tab.h
+@@ -58,6 +58,8 @@
+ LJ_FUNC GCtab * LJ_FASTCALL lj_tab_new1(lua_State *L, uint32_t ahsize);
+ #endif
+ LJ_FUNCA GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt);
++LJ_FUNC int lj_u32_entry(lua_State *L);
++LJ_FUNC int lj_u32_xfer(lua_U32Fast fast, void *column, GCtab *table);
+ LJ_FUNC void LJ_FASTCALL lj_tab_clear(GCtab *t);
+ LJ_FUNC void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t);
+ LJ_FUNC void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits);
+--- a/src/lj_ircall.h
++++ b/src/lj_ircall.h
+@@ -185,6 +185,7 @@
+   _(ANY,	lj_tab_new_ah,		3,   A, TAB, CCI_L|CCI_T) \
+   _(ANY,	lj_tab_new1,		2,  FA, TAB, CCI_L|CCI_T) \
+   _(ANY,	lj_tab_dup,		2,  FA, TAB, CCI_L|CCI_T) \
++  _(ANY,	lj_u32_xfer,		3,   S, INT, 0) \
+   _(ANY,	lj_tab_clear,		1,  FS, NIL, 0) \
+   _(ANY,	lj_tab_newkey,		3,   S, PGC, CCI_L|CCI_T) \
+   _(ANY,	lj_tab_keyindex,	2,  FL, INT, 0) \
+--- a/src/lj_opt_mem.c
++++ b/src/lj_opt_mem.c
+@@ -78,6 +78,8 @@
+   IRRef ref = J->chain[IR_CALLS];
+   while (ref > lim) {
+     IRIns *calls = IR(ref);
++    /* A bulk write invalidates array refs and length, including aliases. */
++    if (calls->op2 == IRCALL_lj_u32_xfer) return 0;
+     if (calls->op2 == IRCALL_lj_tab_clear &&
+ 	(ta == calls->op1 || aa_table(J, ta, calls->op1) != ALIAS_NO))
+       return 0;  /* Conflict. */
+--- a/src/lj_ffrecord.c
++++ b/src/lj_ffrecord.c
+@@ -192,7 +192,40 @@
+ #define recff_nyiu	recff_nyi
+ 
+ /* Must stop the trace for classic C functions with arbitrary side-effects. */
+-#define recff_c		recff_nyi
++static TRef rec_u32_payload(jit_State *J, TRef ud, cTValue *mt)
++{
++  TRef actual = emitir(IRT(IR_FLOAD, IRT_TAB), ud, IRFL_UDATA_META);
++  emitir(IRTG(IR_EQ, IRT_TAB), actual, lj_ir_kgc(J, gcV(mt), IRT_TAB));
++  return emitir(IRT(IR_ADD, IRT_PGC), ud, lj_ir_kintpgc(J, sizeof(GCudata)));
++}
++
++static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
++{
++  cTValue *uv = J->fn->c.upvalue;
++  if (J->fn->c.f == lj_u32_entry && J->maxslot == 2 &&
++      tref_isudata(J->base[0]) &&
++      (tvisnil(uv+3) ? tref_istab(J->base[1]) : tref_isudata(J->base[1]))) {
++    lua_U32Fast fast = *(lua_U32Fast *)uddata(udataV(uv+1));
++    TRef func = lj_ir_kptr(J, (void *)fast);
++    TRef a = rec_u32_payload(J, J->base[0], uv+2);
++    TRef b = J->base[1], ok;
++    if (tvisnil(uv+3)) {
++      /* A regular FFI call would not invalidate the table optimizer. */
++      ok = lj_ir_call(J, IRCALL_lj_u32_xfer, func, a, b);
++    } else {
++      TRef args;
++      b = rec_u32_payload(J, b, uv+3);
++      args = emitir(IRT(IR_CARG, IRT_NIL), a, b);
++      ok = emitir(IRT(IR_CALLXS, IRT_INT), args, func);
++    }
++    /* Failure has no public effects. Replay the call with full diagnostics. */
++    emitir(IRTGI(IR_NE), ok, lj_ir_kint(J, 0));
++    J->needsnap = 1;
++    rd->nres = 0;
++    return;
++  }
++  recff_nyi(J, rd);
++}
+ 
+ /* Emit BUFHDR for the global temporary buffer. */
+ static TRef recff_bufhdr(jit_State *J)

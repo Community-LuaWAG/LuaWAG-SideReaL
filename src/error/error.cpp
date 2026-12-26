@@ -33,6 +33,7 @@ namespace wag {
 namespace {
 
 error_trace g_trace;
+bool g_trace_empty = true;
 trace_capture g_trace_provider = nullptr;
 
 // -----------------------------------------------------------------------------
@@ -66,10 +67,13 @@ trace_capture g_trace_provider = nullptr;
 
 void set_trace(error_trace trace) {
     g_trace = std::move(trace);
+    g_trace_empty = false;
 }
 
 void clear_trace() noexcept {
+    if (g_trace_empty) return;
     g_trace = {};
+    g_trace_empty = true;
 }
 
 const error_trace& current_trace() noexcept {
@@ -78,6 +82,7 @@ const error_trace& current_trace() noexcept {
 
 void set_trace_code(std::string_view code) {
     g_trace.code.assign(code.data(), code.size());
+    g_trace_empty = false;
 }
 
 void set_trace_provider(trace_capture provider) noexcept {

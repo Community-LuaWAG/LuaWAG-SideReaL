@@ -1,0 +1,281 @@
+// Win64 leaf kernel, one straight-line lowering per expanded plan.
+// RCX = column pointers, RDX = uniform vectors, R8D = count, EAX = index.
+// YMM0..3 are transient. The remaining registers cover all live values
+// and the most frequently referenced uniform operands.
+|.arch x64
+|.section code
+|.actionlist u32_actions
+
+struct Emitter {
+    dasm_State* state;
+    int width;
+    bool packed;
+    int cached[uniform_limit]{};
+
+    int reg(int slot, int part) const {
+        return 4 + slot * width + part;
+    }
+
+    int source(int slot, int part, int temp) {
+        if (slot < max_regs) return reg(slot, part);
+        if (cached[slot]) return cached[slot];
+        auto** Dst = &state;
+        | vmovdqa ymm(temp), [rdx+slot*32]
+        return temp;
+    }
+
+    void remainder_step(const Step& op, int a, int dst) {
+        auto** Dst = &state;
+        const auto* s = op.src;
+        // Floor reciprocal. min(r, r-d) selects the corrected
+        // unsigned remainder even when the subtraction wraps.
+        | vpsrlq ymm2, ymm(a), 32
+        | vpmuludq ymm3, ymm(a), [rdx+s[2]*32]
+        | vpmuludq ymm2, ymm2, [rdx+s[2]*32]
+        | vpsrlq ymm3, ymm3, 32
+        | vpblendd ymm2, ymm3, ymm2, 0xaa
+        | vpmulld ymm2, ymm2, [rdx+s[1]*32]
+        | vpsubd ymm2, ymm(a), ymm2
+        | vpsubd ymm3, ymm2, [rdx+s[1]*32]
+        | vpminud ymm(dst), ymm2, ymm3
+    }
+
+    void emit(const Step& op, int part) {
+        auto** Dst = &state;
+        const int dst = reg(op.dst, part);
+        const auto* s = op.src;
+        const int offset = part * (packed ? 64 : 32);
+        if (op.code == Code::load) {
+            if (packed) {
+                | vmovdqa ymm0, [rdx+4*32]
+                | vpand ymm1, ymm0, [r9+rax*4+offset]
+                | vpand ymm2, ymm0, [r9+rax*4+offset+32]
+                | vpackusdw ymm1, ymm1, ymm2
+                | vpermq ymm(dst), ymm1, 0xd8
+            } else {
+                | vmovdqu ymm(dst), [r9+rax*4+offset]
+            }
+        } else if (op.code == Code::index) {
+            if (packed && s[1]) {
+                | vpaddw ymm1, ymm0, [rdx+(5+part)*32]
+                | vpsubw ymm2, ymm1, [rdx+s[1]*32]
+                | vpminuw ymm(dst), ymm1, ymm2
+            } else if (packed) {
+                | vpaddw ymm(dst), ymm0, [rdx+part*32]
+            } else {
+                | vpaddd ymm(dst), ymm0, [rdx+offset]
+                if (s[1]) {
+                    remainder_step(op, dst, dst);
+                }
+            }
+        } else {
+            const int a = source(s[0], part, 0);
+            if (op.code == Code::store) {
+                if (packed) {
+                    | vpmovzxwd ymm1, ymm(a)
+                    | vextracti128 xmm2, ymm(a), 1
+                    | vpmovzxwd ymm2, ymm2
+                    | vmovdqu [r9+rax*4+offset], ymm1
+                    | vmovdqu [r9+rax*4+offset+32], ymm2
+                } else {
+                    | vmovdqu [r9+rax*4+offset], ymm(a)
+                }
+                return;
+            }
+            if (op.code == Code::mov) {
+                | vmovdqa ymm(dst), ymm(a)
+            } else {
+                const int b = op.code == Code::rem ? 0 : source(s[1], part, 1);
+                switch (op.code) {
+                case Code::add:
+                    if (packed) {
+                        | vpaddw ymm(dst), ymm(a), ymm(b)
+                    } else {
+                        | vpaddd ymm(dst), ymm(a), ymm(b)
+                    }
+                    break;
+                case Code::sub:
+                    if (packed) {
+                        | vpsubw ymm(dst), ymm(a), ymm(b)
+                    } else {
+                        | vpsubd ymm(dst), ymm(a), ymm(b)
+                    }
+                    break;
+                case Code::mul:
+                    if (packed) {
+                        | vpmullw ymm(dst), ymm(a), ymm(b)
+                    } else {
+                        | vpmulld ymm(dst), ymm(a), ymm(b)
+                    }
+                    break;
+                case Code::bit_and:
+                    | vpand ymm(dst), ymm(a), ymm(b)
+                    break;
+                case Code::bit_or:
+                    | vpor ymm(dst), ymm(a), ymm(b)
+                    break;
+                case Code::bit_xor:
+                    | vpxor ymm(dst), ymm(a), ymm(b)
+                    break;
+                case Code::shl: case Code::shr:
+                    | vpand ymm2, ymm(b), [rdx+4*32]
+                    if (op.code == Code::shl) {
+                        | vpsllvd ymm(dst), ymm(a), ymm2
+                    } else {
+                        | vpsrlvd ymm(dst), ymm(a), ymm2
+                    }
+                    break;
+                case Code::rem:
+                    remainder_step(op, a, dst);
+                    break;
+                case Code::add_if_eq: case Code::select_eq: {
+                    bool add = op.code == Code::add_if_eq;
+                    int test = add ? b : a;
+                    if (op.offset) {
+                        const int inc = source(s[4], part, 3);
+                        if (packed) {
+                            | vpaddw ymm2, ymm(test), ymm(inc)
+                        } else {
+                            | vpaddd ymm2, ymm(test), ymm(inc)
+                        }
+                        test = 2;
+                    }
+                    if (op.test) {
+                        const int mask = source(op.test, part, 3);
+                        | vpand ymm2, ymm(test), ymm(mask)
+                        test = 2;
+                    }
+                    const int match = add ? source(s[2], part, 3) : b;
+                    if (packed) {
+                        | vpcmpeqw ymm2, ymm(test), ymm(match)
+                    } else {
+                        | vpcmpeqd ymm2, ymm(test), ymm(match)
+                    }
+                    const int value = source(s[3], part, 3);
+                    if (add) {
+                        | vpand ymm2, ymm2, ymm(value)
+                        if (packed) {
+                            | vpaddw ymm(dst), ymm(a), ymm2
+                        } else {
+                            | vpaddd ymm(dst), ymm(a), ymm2
+                        }
+                    } else {
+                        const int yes = source(s[2], part, 0);
+                        | vpblendvb ymm(dst), ymm(value), ymm(yes), ymm2
+                    }
+                    break;
+                }
+                default: __builtin_unreachable();
+                }
+            }
+        }
+        if (op.mask) {
+            // YMM0 still holds the index base for subsequent parts.
+            const int mask = source(op.mask, part, 1);
+            | vpand ymm(dst), ymm(dst), ymm(mask)
+        }
+    }
+
+    void generate(const Plan& plan) {
+        auto** Dst = &state;
+        int freq[uniform_limit]{};
+        for (int pc = 0; pc < plan.steps; ++pc) {
+            const auto& op = plan.code[pc];
+            for (int input : op.src) ++freq[input];
+            ++freq[op.mask];
+            ++freq[op.test];
+        }
+        const int stride = width * lanes * (packed ? 2 : 1);
+        | xor r10d, r10d
+        | xor eax, eax
+        | sub r8d, stride
+        | jl >2
+        | sub rsp, 160
+        for (int r = 6; r < 16; ++r) {
+            | vmovdqu [rsp+(r-6)*16], xmm(r)
+        }
+        for (int r = reg(plan.width, 0); r < 16; ++r) {
+            int slot = std::max_element(freq+max_regs, freq+plan.end) - freq;
+            if (freq[slot] < 2) break;
+            cached[slot] = r;
+            freq[slot] = 0;
+            | vmovdqa ymm(r), [rdx+slot*32]
+        }
+        |.align 32
+        |1:
+        for (int pc = 0; pc < plan.steps; ++pc) {
+            const auto& op = plan.code[pc];
+            if (op.code == Code::load || op.code == Code::store) {
+                int col = op.code == Code::load ? op.src[0] : op.dst;
+                | mov r9, [rcx+col*8]
+            } else if (op.code == Code::index) {
+                if (packed) {
+                    if (op.src[1]) {
+                        | vmovd xmm0, r10d
+                    } else {
+                        | vmovd xmm0, eax
+                    }
+                    | vpbroadcastw ymm0, xmm0
+                } else {
+                    | vmovd xmm0, eax
+                    | vpbroadcastd ymm0, xmm0
+                }
+            }
+            for (int j = 0; j < width; ++j) emit(op, j);
+        }
+        if (packed && plan.period) {
+            | add r10d, int(stride % plan.period)
+            | mov r11d, r10d
+            | sub r11d, int(plan.period)
+            | cmovae r10d, r11d
+        }
+        | add eax, stride
+        | cmp eax, r8d
+        | jle <1
+        | vzeroupper
+        for (int r = 6; r < 16; ++r) {
+            | vmovdqu xmm(r), [rsp+(r-6)*16]
+        }
+        | add rsp, 160
+        |2:
+        | ret
+    }
+};
+
+void compile_kernel(lua_State* L, Plan& plan) {
+    if (plan.width > 6 || !plan.steps || !has_avx2()) return;
+    dasm_State state{};
+    Emitter emitter{&state, plan.width <= 3 ? 4 : 2, plan.packed};
+    int labels[10];
+    state.maxsection = 1;
+    state.lglabels = labels;
+    state.lgsize = sizeof(labels);
+    auto& section = state.sections[0];
+    section.bsize = (256 + 160 * plan.steps) * sizeof(int);
+    section.buf = static_cast<int*>(lua_newuserdata(L, section.bsize));
+    section.epos = section.bsize / sizeof(int) - DASM_MAXSECPOS;
+    dasm_setup(&emitter.state, u32_actions);
+    emitter.generate(plan);
+    size_t bytes = 0;
+    int status = dasm_link(&emitter.state, &bytes);
+    if (status) luaL_error(L, "u32: DynASM link error %d", status);
+    void* code = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!code) luaL_error(L, "u32: VirtualAlloc error %d", int(GetLastError()));
+    status = dasm_encode(&emitter.state, code);
+    DWORD old;
+    if (status || !VirtualProtect(code, bytes, PAGE_EXECUTE_READ, &old) ||
+        !FlushInstructionCache(GetCurrentProcess(), code, bytes)) {
+        const int error = status ? status : int(GetLastError());
+        VirtualFree(code, 0, MEM_RELEASE);
+        luaL_error(L, "u32: kernel creation error %d", error);
+    }
+    plan.kernel = reinterpret_cast<Plan::Kernel>(code);
+    lua_pop(L, 1);
+}
+
+int free_kernel(lua_State* L) {
+    auto& plan = *static_cast<Plan*>(lua_touserdata(L, 1));
+    if (plan.kernel) VirtualFree(reinterpret_cast<void*>(plan.kernel), 0, MEM_RELEASE);
+    plan.kernel = nullptr;
+    return 0;
+}

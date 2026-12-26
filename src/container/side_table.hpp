@@ -44,6 +44,9 @@ public:
  /// 新增一条；该下标已有条目 ⇒ L3（不变量被破坏）。
     void add(std::uint32_t index, const hit_entry& e);
 
+ /// Reserve storage before a container allocation so add() cannot allocate.
+    [[nodiscard]] bool reserve_for_add() noexcept;
+
  /// 删除一条（swap-remove）；没有条目 ⇒ L3（不静默）。
     void remove(std::uint32_t index);
 

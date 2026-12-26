@@ -20,6 +20,8 @@
 -- =============================================================================
 
 local M = {}
+local object_bridge = rawget(_G, "__wag_object_publish")
+rawset(_G, "__wag_object_publish", nil)
 
 local resolve = require("WagLib.resolve")
 
@@ -59,6 +61,7 @@ function M.load_layers(reload_files, exact_layer_names)
     for _, layer in ipairs(resolve.layers) do
         M.load_one_layer(layer, reload_files, exact_layer_names)
     end
+    object_bridge = nil
 end
 
 --- 装载一个层。
@@ -104,7 +107,13 @@ end
 --        这本身就是已定的行为（L2）
 --   ⇒ 也就是说：pcall 在这里不是"兜底"，而是"实现那条已定的可降级行为"。
 function M.load_one_module(layer, module_name)
+    local provide = object_bridge and module_name == "Lumi.Basic.object"
+    if provide then
+        rawset(_G, "__wag_object_publish", object_bridge)
+        object_bridge = nil
+    end
     local ok, err = pcall(require, module_name)
+    if provide then rawset(_G, "__wag_object_publish", nil) end
 
     if not ok then
         -- 【L2：记一条，然后继续装下一个】

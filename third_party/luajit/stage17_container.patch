@@ -1,0 +1,323 @@
+--- a/src/lua.h
++++ b/src/lua.h
+@@ -10,6 +10,7 @@
+ #define lua_h
+ 
+ #include <stdarg.h>
++#include <stdint.h>
+ #include <stddef.h>
+ 
+ 
+@@ -182,6 +183,8 @@
+ #define LUA_RAWROWS 1
+ enum { LUA_ROW_FLOAT, LUA_ROW_UNSIGNED53, LUA_ROW_FALSE_ONLY,
+        LUA_ROW_FALSY, LUA_ROW_SIGNED53, LUA_ROW_U32, LUA_ROW_U16, LUA_ROW_U8 };
++enum { LUA_ROW_BOOL = 8, LUA_ROW_TABLE, LUA_ROW_HIT_KIND, LUA_ROW_DIMENSION,
++       LUA_ROW_STRICT = 128 };
+ typedef struct lua_RowField {
+   const char *name;
+   unsigned char offset, kind, limit;
+@@ -211,6 +214,21 @@
+                              double, double, int);
+ LUA_API void lua_pushbatchffi(lua_State *L, lua_CFunction slow, lua_BatchFast fast,
+                              void *owner, const char *batchmt, const char *columnmt);
++
++#define LUA_CONTAINER 1
++/* Project into caller-owned scratch. Any nested table is borrowed only
++** until the host returns, without allocation, GC or callbacks. */
++LUA_API int lua_rawtable_row(const void *table, const lua_RowSchema *s, void *row);
++LUA_API void lua_pushu53array(lua_State *L, const uint64_t *vals, int n);
++typedef struct lua_ContainerOp {
++  void *owner;
++  lua_CFunction slow;
++  double (*spawn)(void *, double, double, const void *);
++  int (*write)(void *, double, const void *);
++  int (*kill)(void *, double);
++  int (*pose)(void *, double, double, double, double, int);
++} lua_ContainerOp;
++LUA_API void lua_pushcontainer(lua_State *L, const lua_ContainerOp *op, int nup);
+ 
+ LUA_API void  (lua_rawgeti) (lua_State *L, int idx, int n);
+ LUA_API void  (lua_createtable) (lua_State *L, int narr, int nrec);
+--- a/src/lj_api.c
++++ b/src/lj_api.c
+@@ -709,6 +709,20 @@
+ {
+   lj_gc_check(L);
+   settabV(L, L->top, lj_tab_new_ah(L, (uint32_t)narray, (uint32_t)nrec));
++  incr_top(L);
++}
++
++LUA_API void lua_pushu53array(lua_State *L, const uint64_t *vals, int n)
++{
++  GCtab *t;
++  TValue *dst;
++  int i;
++  /* As in lua_createtable, collect before allocation. No GC while filling. */
++  lj_gc_check(L);
++  t = lj_tab_new(L, (MSize)n + 1, 0);
++  dst = arrayslot(t, 1);
++  for (i = 0; i < n; i++) dst[i].n = (double)vals[i];
++  settabV(L, L->top, t);
+   incr_top(L);
+ }
+ 
+@@ -931,6 +945,74 @@
+   if (tvisnil(&p->val)) return 1;
+   k = &slots[rowhash(p->key.u64, multiplier)];
+   return k->key.u64 != p->key.u64 || rowfield(row, k, &p->val);
++}
++
++static LJ_AINLINE int singlefield(uint8_t *row, const RowKey *k, cTValue *v)
++{
++  uint8_t *dst = row + k->offset;
++  if (k->kind & LUA_ROW_STRICT) {
++    RowKey numeric = *k;
++    if (!tvisnumber(v)) return 0;
++    numeric.kind &= ~LUA_ROW_STRICT;
++    return rowfield(row, &numeric, v);
++  }
++  switch (k->kind) {
++  case LUA_ROW_BOOL:
++    if (!tvisbool(v)) return 0;
++    *dst = (uint8_t)boolV(v);
++    return 1;
++  case LUA_ROW_TABLE: {
++    const GCtab *nested;
++    if (!tvistab(v)) return 0;
++    nested = tabV(v);
++    if (gcref(nested->metatable)) return 0;
++    memcpy(dst, &nested, sizeof(nested));
++    return 1;
++  }
++  case LUA_ROW_HIT_KIND: {
++    GCstr *kind;
++    if (!tvisstr(v)) return 0;
++    kind = strV(v);
++    if (kind->len == 5 && !memcmp(strdata(kind), "point", 5)) *dst = 1;
++    else if (kind->len == 7 && !memcmp(strdata(kind), "ellipse", 7)) *dst = 2;
++    else if (kind->len == 4 && !memcmp(strdata(kind), "rect", 4)) *dst = 3;
++    else return 0;
++    return 1;
++  }
++  case LUA_ROW_DIMENSION: {
++    float f;
++    if (!tvisnum(v) || !(v->n >= 0 && v->n <= FLT_MAX)) return 0;
++    f = (float)v->n;
++    memcpy(dst, &f, sizeof(f));
++    return 1;
++  }
++  default:
++    return rowfield(row, k, v);
++  }
++}
++
++LUA_API int lua_rawtable_row(const void *table, const lua_RowSchema *s, void *out)
++{
++  const GCtab *b = (const GCtab *)table;
++  uint8_t *row = (uint8_t *)out;
++  if (gcref(b->metatable)) return 0;
++  if (LJ_LIKELY(b->hmask <= 31)) {
++    const Node *p = noderef(b->node), *end = p + b->hmask + 1;
++    for (; p < end; p++) {
++      const RowKey *k;
++      if (tvisnil(&p->val)) continue;
++      k = &s->slots[rowhash(p->key.u64, s->multiplier)];
++      if (k->key.u64 == p->key.u64 && !singlefield(row, k, &p->val)) return 0;
++    }
++  } else {
++    int j;
++    for (j = 0; j < s->count; j++) {
++      const RowKey *k = &s->slots[s->order[j]];
++      cTValue *v = lj_tab_getstr((GCtab *)b, strV(&k->key));
++      if (v && !tvisnil(v) && !singlefield(row, k, v)) return 0;
++    }
++  }
++  return 1;
+ }
+ 
+ LUA_API int lua_rawrows(lua_State *L, int ref, int count, const lua_RowSchema *s,
+@@ -1190,6 +1272,57 @@
+   return 1;
+ }
+ 
++double lj_container_spawn(const lua_ContainerOp *op, double pool, double cls, GCtab *b)
++{
++  return op->spawn(op->owner, pool, cls, b);
++}
++
++int lj_container_write(const lua_ContainerOp *op, double h, GCtab *b)
++{
++  return op->write(op->owner, h, b);
++}
++
++int lj_container_pose(const lua_ContainerOp *op, double h, double x, double y,
++                      double rot, int mask)
++{
++  return op->pose(op->owner, h, x, y, rot, mask);
++}
++
++int lj_container_kill(const lua_ContainerOp *op, double h)
++{
++  return op->kill(op->owner, h);
++}
++
++int lj_container_entry(lua_State *L)
++{
++  GCfunc *fn = curr_func(L);
++  const lua_ContainerOp *op = lj_container_op(fn);
++  TValue *args = L->base;
++  ptrdiff_t n = L->top - args;
++  if (n && tvisnum(args)) {
++    if (op->spawn && n == 3 && tvisnum(args+1) && tvistab(args+2)) {
++      double h = lj_container_spawn(op, args->n, args[1].n, tabV(args+2));
++      if (h != 0) {
++        setnumV(L->top, h);
++        incr_top(L);
++        return 1;
++      }
++    } else if (op->write && n == 2 && tvistab(args+1)) {
++      if (lj_container_write(op, args->n, tabV(args+1))) return 0;
++    } else if (op->kill && n == 1 && lj_container_kill(op, args->n)) {
++      return 0;
++    }
++  }
++  return op->slow(L);
++}
++
++LUA_API void lua_pushcontainer(lua_State *L, const lua_ContainerOp *op, int nup)
++{
++  /* Keep the slow reader's string upvalues in their original positions. */
++  *(lua_ContainerOp *)lua_newuserdata(L, sizeof(*op)) = *op;
++  lua_pushcclosure(L, lj_container_entry, nup+1);
++}
++
+ int lj_batch_entry(lua_State *L)
+ {
+   return funcV(&curr_func(L)->c.upvalue[0])->c.f(L);
+--- a/src/lj_tab.h
++++ b/src/lj_tab.h
+@@ -58,6 +58,13 @@
+ LJ_FUNC GCtab * LJ_FASTCALL lj_tab_new1(lua_State *L, uint32_t ahsize);
+ #endif
+ LJ_FUNCA GCtab * LJ_FASTCALL lj_tab_dup(lua_State *L, const GCtab *kt);
++#define lj_container_ud(fn) udataV(&(fn)->c.upvalue[(fn)->c.nupvalues-1])
++#define lj_container_op(fn) ((const lua_ContainerOp *)uddata(lj_container_ud(fn)))
++LJ_FUNC int lj_container_entry(lua_State *L);
++LJ_FUNC double lj_container_spawn(const lua_ContainerOp *, double, double, GCtab *);
++LJ_FUNC int lj_container_write(const lua_ContainerOp *, double, GCtab *);
++LJ_FUNC int lj_container_pose(const lua_ContainerOp *, double, double, double, double, int);
++LJ_FUNC int lj_container_kill(const lua_ContainerOp *, double);
+ LJ_FUNC int lj_batch_entry(lua_State *L);
+ LJ_FUNC int lj_batch_xfer(lua_BatchFast fast, void *owner, void *batch,
+                           const void *a, const void *b, double first,
+--- a/src/lj_ircall.h
++++ b/src/lj_ircall.h
+@@ -186,6 +186,10 @@
+   _(ANY,	lj_tab_new1,		2,  FA, TAB, CCI_L|CCI_T) \
+   _(ANY,	lj_tab_dup,		2,  FA, TAB, CCI_L|CCI_T) \
+   _(ANY,	lj_u32_xfer,		3,   S, INT, 0) \
++  _(ANY,	lj_container_spawn,	4,   S, NUM, 0) \
++  _(ANY,	lj_container_write,	3,   S, INT, 0) \
++  _(ANY,	lj_container_pose,	6,   S, INT, 0) \
++  _(ANY,	lj_container_kill,	2,   S, INT, 0) \
+   _(ANY,	lj_batch_xfer,		8,   S, INT, 0) \
+   _(ANY,	lj_tab_clear,		1,  FS, NIL, 0) \
+   _(ANY,	lj_tab_newkey,		3,   S, PGC, CCI_L|CCI_T) \
+--- a/src/lj_ffrecord.c
++++ b/src/lj_ffrecord.c
+@@ -199,9 +199,81 @@
+   return emitir(IRT(IR_ADD, IRT_PGC), ud, lj_ir_kintpgc(J, sizeof(GCudata)));
+ }
+ 
++/* Passing a temporary table to C forces allocation. For a fresh literal
++** whose complete key set is a subset of x/y/rot, forward its SSA values
++** instead. A new key, metatable store or intervening call invalidates
++** this proof. All other writes are projected from the actual table. */
++static TRef rec_container_write(jit_State *J, RecordFFData *rd, TRef ptr, TRef h)
++{
++  TRef tab = J->base[1];
++  IRRef ref = tref_ref(tab);
++  if (IR(ref)->o == IR_TDUP && J->chain[IR_NEWREF] < ref &&
++      J->chain[IR_FSTORE] < ref && J->chain[IR_CALLS] < ref &&
++      J->chain[IR_CALLXS] < ref && lj_container_op(J->fn)->pose) {
++    GCtab *tmpl = ir_ktab(IR(IR(ref)->op1));
++    const Node *node = noderef(tmpl->node);
++    cTValue *keys = J->fn->c.upvalue;
++    TRef zero = lj_ir_knum(J, 0), values[3] = {zero, zero, zero};
++    int mask = 0;
++    MSize i;
++    if (tmpl->hmask > 31) goto generic;
++    for (i = 0; i <= tmpl->hmask; i++) {
++      RecordIndex ix;
++      TRef val;
++      int slot;
++      if (tvisnil(&node[i].key)) continue;
++      if (node[i].key.u64 == keys[0].u64) slot = 0;
++      else if (node[i].key.u64 == keys[1].u64) slot = 1;
++      else if (node[i].key.u64 == keys[4].u64) slot = 2;
++      else goto generic;
++      ix.tab = tab;
++      ix.key = lj_ir_kstr(J, strV(&node[i].key));
++      ix.val = 0;
++      ix.idxchain = 0;
++      ix.tabv = rd->argv[1];
++      ix.keyv = node[i].key;
++      val = lj_record_idx(J, &ix);
++      if (tref_isnil(val)) continue;
++      if (!tref_isnumber(val)) goto generic;
++      values[slot] = lj_ir_tonum(J, val);
++      mask |= 1 << slot;
++    }
++    return lj_ir_call(J, IRCALL_lj_container_pose, ptr, h, values[0], values[1],
++                      values[2], lj_ir_kint(J, mask));
++  }
++generic:
++  return lj_ir_call(J, IRCALL_lj_container_write, ptr, h, tab);
++}
++
+ static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
+ {
+   cTValue *uv = J->fn->c.upvalue;
++  if (J->fn->c.f == lj_container_entry && J->maxslot && tref_isnumber(J->base[0])) {
++    const lua_ContainerOp *op = lj_container_op(J->fn);
++    TRef ud = lj_ir_kgc(J, obj2gco(lj_container_ud(J->fn)), IRT_UDATA);
++    TRef ptr = emitir(IRT(IR_ADD, IRT_PGC), ud, lj_ir_kintpgc(J, sizeof(GCudata)));
++    TRef first = lj_ir_tonum(J, J->base[0]), ok;
++    /* Only a successful call publishes. A zero result exits to the
++    ** pre-call snapshot so the interpreter can report the original error. */
++    if (op->spawn && J->maxslot == 3 && tref_isnumber(J->base[1]) &&
++        tref_istab(J->base[2])) {
++      TRef cls = lj_ir_tonum(J, J->base[1]);
++      TRef h = lj_ir_call(J, IRCALL_lj_container_spawn, ptr, first, cls, J->base[2]);
++      emitir(IRTG(IR_NE, IRT_NUM), h, lj_ir_knum(J, 0));
++      J->base[0] = h;
++      rd->nres = 1;
++    } else {
++      if (op->write && J->maxslot == 2 && tref_istab(J->base[1]))
++        ok = rec_container_write(J, rd, ptr, first);
++      else if (op->kill && J->maxslot == 1)
++        ok = lj_ir_call(J, IRCALL_lj_container_kill, ptr, first);
++      else { recff_nyi(J, rd); return; }
++      emitir(IRTGI(IR_NE), ok, lj_ir_kint(J, 0));
++      rd->nres = 0;
++    }
++    J->needsnap = 1;
++    return;
++  }
+   if (J->fn->c.f == lj_batch_entry) {
+     int columns = !tvisnil(uv+3);
+     BCReg narg = columns ? 4 : 3;
+--- a/src/lj_opt_mem.c
++++ b/src/lj_opt_mem.c
+@@ -360,7 +360,9 @@
+   IRRef1 *refp = &J->chain[fins->o];
+   IRRef ref = *refp;
+   /* Host calls can observe both array and hash slots. CALLS marks the
+-  ** whole CARG chain (including the table) live in lj_opt_sink. */
++  ** whole CARG chain (including the table) live in lj_opt_sink.
++  ** This includes read-only container spawn/write projections: stores
++  ** preceding a projection must survive even if overwritten afterwards. */
+   if (J->chain[IR_CALLS] > xref) xref = J->chain[IR_CALLS];
+   while (ref > xref) {  /* Search for redundant or conflicting stores. */
+     IRIns *store = IR(ref);

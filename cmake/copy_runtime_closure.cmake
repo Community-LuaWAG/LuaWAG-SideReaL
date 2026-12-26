@@ -60,6 +60,10 @@ foreach(_dep IN LISTS _resolved)
     endif()
 
     get_filename_component(_dep_name "${_dep_path}" NAME)
+    # The directly deployed LuaJIT matches the selected import library.
+    if(WAG_LUAJIT_DLL AND _dep_lower MATCHES "/lua51[.]dll$")
+        continue()
+    endif()
     if(_dep_name STREQUAL "")
         continue()
     endif()

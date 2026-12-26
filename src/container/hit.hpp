@@ -81,6 +81,8 @@ struct hit_aabb {
 /// 旋转后的 AABB；圆/正方形跳过三角函数。
 [[nodiscard]] hit_aabb hit_world_aabb(const hit_entry& h, float x, float y,
                                       float rot) noexcept;
+[[nodiscard]] hit_aabb hit_conservative_aabb(const hit_entry& h, float x, float y,
+                                             float rot) noexcept;
 
 /// 窄相：两个判定是否相交。
 /// 精确度分级：

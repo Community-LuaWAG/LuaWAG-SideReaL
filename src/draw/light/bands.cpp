@@ -21,6 +21,7 @@
 #include <SDL3/SDL_opengl.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <utility>
@@ -45,33 +46,30 @@ bool renderer::light_band_declare(const std::string& id, std::int64_t from,
               " to=" + std::to_string(to) + "）";
         return false;
     }
-    if (bands_.find(id) != bands_.end()) {
+    const auto pos = std::lower_bound(bands_.begin(), bands_.end(), id,
+        [](const band_def& band, const std::string& key) { return band.id < key; });
+    if (pos != bands_.end() && pos->id == id) {
         err = "band「" + id + "」已经声明过（每帧每条带只声明一次）";
         return false;
     }
-    for (const auto& kv : bands_) {
-        const band_def& b = kv.second;
+    for (const auto& b : bands_) {
         if (from <= b.to && to >= b.from) {
             err = "band「" + id + "」与「" + b.id + "」的 layer 区间重叠";
             return false;
         }
     }
-    band_def b;
-    b.id = id;
-    b.from = from;
-    b.to = to;
-    b.committed = false;
-    bands_.emplace(id, b);
+    bands_.insert(pos, band_def{id, from, to, false});
     return true;
 }
 
 bool renderer::light_commit(const std::string& id, std::string& err) {
-    const auto it = bands_.find(id);
+    const auto it = std::find_if(bands_.begin(), bands_.end(),
+        [&](const band_def& band) { return band.id == id; });
     if (it == bands_.end()) {
         err = "commit 的 band「" + id + "」没有声明";
         return false;
     }
-    if (it->second.committed) {
+    if (it->committed) {
         err = "band「" + id + "」本帧已经 commit 过";
         return false;
     }
@@ -80,17 +78,18 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
         frame_light_cpu_ms_ += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - cpu_start).count();
     };
-    std::vector<light::light> selected;
-    std::vector<light::light> rest;
+    // Compact uncommitted lights in place, preserving both submission orders.
+    auto& selected = selected_lights_;
+    selected.clear();
     selected.reserve(lights_.size());
-    for (const light::light& l : lights_) {
-        if (l.layer >= it->second.from && l.layer <= it->second.to) {
-            selected.push_back(l);
-        } else {
-            rest.push_back(l);
-        }
-    }
-    it->second.committed = true;
+    bool has_self_only = false;
+    std::erase_if(lights_, [&](const light::light& l) {
+        if (l.layer < it->from || l.layer > it->to) return false;
+        selected.push_back(l);
+        has_self_only |= l.r == light::reach::self_only;
+        return true;
+    });
+    it->committed = true;
     ++frame_commits_;
     if (frame_commits_ > 8 && !warned_commits_) {
         warned_commits_ = true;
@@ -103,16 +102,9 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
         finish_cpu();
         return true;
     }
-    bool has_self_only = false;
-    for (const light::light& l : selected) {
-        if (l.r == light::reach::self_only) {
-            has_self_only = true;
-            break;
-        }
-    }
     band_mask_active_ = false;
     // 先把本带之前收集的场景几何发射出去（commit 是"带边界"）。
-    sort_and_emit_draws_(has_self_only ? &it->second : nullptr);
+    sort_and_emit_draws_(has_self_only ? &*it : nullptr);
     const std::uint32_t n = static_cast<std::uint32_t>(selected.size());
     if (n > 256 && !warned_light_count_) {
         warned_light_count_ = true;
@@ -126,7 +118,7 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
     lights_.swap(selected);
     render_light_pass_(); // 内部会清空 lights_
     band_mask_active_ = false;
-    lights_ = std::move(rest);
+    lights_.swap(selected);
     finish_cpu();
     return true;
 }
@@ -135,8 +127,8 @@ bool renderer::light_layer_in_band(std::int64_t layer) const {
     if (bands_.empty()) {
         return true;
     }
-    for (const auto& kv : bands_) {
-        if (layer >= kv.second.from && layer <= kv.second.to) {
+    for (const auto& band : bands_) {
+        if (layer >= band.from && layer <= band.to) {
             return true;
         }
     }
@@ -190,14 +182,16 @@ void renderer::render_band_mask_(std::int64_t from, std::int64_t to) {
     const int bh = light::map_height;
     ensure_render_target_(band_mask_, bw, bh, false);
     bind_render_target_(band_mask_);
-    const GLboolean blend_was = glIsEnabled(GL_BLEND);
-    glDisable(GL_BLEND);
+    // Overwrite coverage regardless of the hook's blend enable bit.
+    glBlendFunc(GL_ONE, GL_ZERO);
+    gl_api::blend_equation_separate(gl_api::func_add, gl_api::func_add);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     // 本带没有几何时，清零的掩码就是 self_only 的零覆盖结果。
     band_mask_active_ = true;
 
-    std::vector<float> tris;
+    auto& tris = band_triangles_;
+    tris.clear();
     for (const draw_item& it : draw_items_) {
         if (it.layer < from || it.layer > to) {
             continue;
@@ -206,7 +200,7 @@ void renderer::render_band_mask_(std::int64_t from, std::int64_t to) {
             emit_instance_geometry_(instance_batches_[it.vertex_begin], white_texture_, true);
             continue;
         }
-        if (it.vertex_begin + it.vertex_count > frame_vertices_.size()) {
+        if (it.vertex_begin + it.total_vertices() > frame_vertices_.size()) {
             continue;
         }
         const vertex* v = frame_vertices_.data() + it.vertex_begin;
@@ -214,7 +208,16 @@ void renderer::render_band_mask_(std::int64_t from, std::int64_t to) {
             tris.push_back(a.x);
             tris.push_back(a.y);
         };
-        if (it.topology == geometry_kind::fan) {
+        if (it.topology == geometry_kind::quads) {
+            for (std::size_t k = 0; k < it.total_vertices(); k += 4) {
+                push(v[k]);
+                push(v[k + 1]);
+                push(v[k + 2]);
+                push(v[k]);
+                push(v[k + 2]);
+                push(v[k + 3]);
+            }
+        } else if (it.topology == geometry_kind::fan) {
             for (std::uint32_t k = 1; k + 1 < it.vertex_count; ++k) {
                 push(v[0]);
                 push(v[k]);
@@ -228,7 +231,6 @@ void renderer::render_band_mask_(std::int64_t from, std::int64_t to) {
     }
     if (tris.empty()) {
         unbind_render_target_();
-        if (blend_was) glEnable(GL_BLEND);
         return;
     }
 
@@ -278,7 +280,6 @@ void main() { frag = vec4(1.0, 0.0, 0.0, 1.0); }
     gl_api::draw_arrays(GL_TRIANGLES, 0, static_cast<gl_api::int_t>(tris.size() / 2));
     gl_api::bind_vertex_array(0);
     unbind_render_target_();
-    if (blend_was) glEnable(GL_BLEND);
 }
 
 void renderer::debug_band_selftest_() {
@@ -287,10 +288,10 @@ void renderer::debug_band_selftest_() {
         return;
     }
     const char* env = std::getenv("WAG_BAND_SELFTEST");
+    done = true;
     if (env == nullptr || env[0] == '\0' || env[0] == '0') {
         return;
     }
-    done = true;
 
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, static_cast<int>(frame_pixel_[0]),
@@ -347,10 +348,10 @@ void renderer::debug_selfonly_selftest_() {
         return;
     }
     const char* env = std::getenv("WAG_SELFONLY_SELFTEST");
+    done = true;
     if (env == nullptr || env[0] == '\0' || env[0] == '0') {
         return;
     }
-    done = true;
 
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, static_cast<int>(frame_pixel_[0]),
@@ -412,10 +413,10 @@ void renderer::debug_budget_selftest_() {
         return;
     }
     const char* env = std::getenv("WAG_BUDGET_SELFTEST");
+    done = true;
     if (env == nullptr || env[0] == '\0' || env[0] == '0') {
         return;
     }
-    done = true;
 
     std::string err;
     for (int i = 0; i < 9; ++i) {

@@ -48,28 +48,34 @@ void run_collisions(engine& eng) {
     const auto t0 = std::chrono::steady_clock::now();
 
     auto& world = eng.collision_world_ref();
-    const bool has_pair_request = std::any_of(
-        reqs.begin(), reqs.end(), [](const collision_request& r) {
-            return r.k == collision_request::kind::pair;
-        });
-    if (has_pair_request) {
-        world.rebuild();
+    const auto request_count = reqs.size();
+    const bool single_pair = request_count == 1 && reqs[0].k == collision_request::kind::pair;
+    auto& hits = world.hit_buffer();
+    if (single_pair) {
+        world.collect_single_pair(reqs[0].group_a, reqs[0].group_b, hits);
     } else {
-        world.rebuild_for_check_one();
+        const auto one_count = static_cast<std::size_t>(std::count_if(
+            reqs.begin(), reqs.end(), [](const collision_request& r) {
+                return r.k == collision_request::kind::one;
+            }));
+        if (one_count != request_count) {
+            world.rebuild();
+            world.hint_check_one_queries(one_count);
+        } else {
+            world.rebuild_for_check_one(one_count);
+        }
     }
     st.items = world.item_count();
-    const auto request_count = reqs.size();
     st.requests = request_count;
 
     // 每个请求先收完结果再回调。回调可以销毁对象，其他请求会跳过已失效的候选。
     auto& sc = eng.script();
-    std::vector<container::handle> hits;
     for (std::size_t i = 0; i < request_count; ++i) {
         // Lua can append to reqs during a callback, invalidating vector references.
         const auto r = reqs[i];
-        hits.clear();
+        if (!single_pair) hits.clear();
         if (r.k == collision_request::kind::pair) {
-            world.check(r.group_a, r.group_b, &collect, &hits, request_count == 1);
+            if (!single_pair) world.check(r.group_a, r.group_b, &collect, &hits);
             st.candidates += world.candidate_count();
         } else {
             // check_one 的公开候选数始终是本轮重建的条目数，包括失效来源。

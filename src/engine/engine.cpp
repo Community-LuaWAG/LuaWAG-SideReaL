@@ -425,7 +425,7 @@ struct engine::impl {
     collision_stats col_stats;
 };
 
-engine::engine() : impl_(new impl()) {
+engine::engine() : impl_(new impl()), renderer_(impl_->rend) {
  // 【构造不做事】这是一个刻意的性质：构造不会失败，因此启动序列里的失败
  // 只可能来自"动作"（创建窗口、建 Lua 状态），而那些动作有明确的返回值
  // 或明确的报错路径。
@@ -752,10 +752,6 @@ platform::window& engine::window() noexcept {
     return impl_->win;
 }
 
-draw::renderer& engine::renderer() noexcept {
-    return impl_->rend;
-}
-
 script::state& engine::script() noexcept {
     return impl_->sc;
 }
@@ -798,10 +794,6 @@ container::collision_world& engine::collision_world_ref() {
 // =============================================================================
 // 绘制相位门（2026，子目标 2：绘序统一管线）
 // =============================================================================
-
-bool engine::draws_allowed() const noexcept {
-    return draws_allowed_;
-}
 
 render_stage engine::current_render_stage() const noexcept {
     return render_stage_;

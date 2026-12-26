@@ -1,0 +1,681 @@
+/* Four-lane int32 lowering for single-number GC64 numeric FOR roots.
+** Read the entire body, including the path the recorder didn't take. Only
+** local temporaries may be assigned, followed by one final array store.
+*/
+
+/* One bounded section, no allocator or error exits inside the assembler. */
+#define DASM_CHECKS
+#define DASM_M_GROW(ctx, t, p, sz, need) do { \
+  if ((size_t)(need) > (sz)) { \
+    if (*(ctx)) (*(ctx))->status = DASM_S_NOMEM; \
+    return; \
+  } \
+} while (0)
+#define DASM_M_FREE(ctx, p, sz) ((void)0)
+#include "../dynasm/dasm_proto.h"
+#include "../dynasm/dasm_x86.h"
+
+|.arch x64
+|.section code
+|.actionlist vec_actions
+
+static int64_t vec_min(int64_t a, int64_t b) { return a < b ? a : b; }
+static int64_t vec_max(int64_t a, int64_t b) { return a > b ? a : b; }
+
+enum { V_MAX = 96, V_ARRAYS = 3, V_FIRST = 4, V_REGS = 16 };
+enum { V_CONST, V_SLOT, V_INDEX, V_LOAD, V_ADD, V_SUB, V_MUL, V_MOD,
+       V_EQ, V_GT, V_SELECT, V_PHASE };
+
+typedef struct VecNode {
+  int op, x, y, z, imm;
+  int32_t lo, hi;
+  int64_t slope, bias;
+  int affine, last, reg, delta, divisor;
+} VecNode;
+
+typedef struct VecArray {
+  int slot, offset;
+} VecArray;
+
+typedef struct VecPlan {
+  GCproto *pt;
+  VecNode node[V_MAX];  /* Reference zero means unsupported/undefined. */
+  VecArray array[V_ARRAYS];
+  int base, count, arrays, dest, value;
+  uint8_t required[BCMAX_A+1];  /* Slot types across both arms of a diamond. */
+  int slots[BCMAX_A+1];
+} VecPlan;
+
+static int vec_new(VecPlan *v, int op, int x, int y, int z, int imm,
+                   int64_t lo, int64_t hi)
+{
+  int i;
+  VecNode *n;
+  if (lo < INT32_MIN || hi > INT32_MAX) return 0;
+  for (i = 1; i <= v->count; i++) {
+    n = &v->node[i];
+    if (n->op == op && n->x == x && n->y == y && n->z == z && n->imm == imm)
+      return i;
+  }
+  if (v->count == V_MAX-1) return 0;
+  n = &v->node[++v->count];
+  n->op = op; n->x = x; n->y = y; n->z = z; n->imm = imm;
+  n->lo = (int32_t)lo; n->hi = (int32_t)hi;
+  n->affine = op == V_INDEX || op == V_CONST;
+  n->slope = op == V_INDEX;
+  n->bias = op == V_CONST ? imm : 0;
+  return v->count;
+}
+
+static int vec_const(VecPlan *v, int32_t k)
+{
+  return vec_new(v, V_CONST, 0, 0, 0, k, k, k);
+}
+
+static int vec_number(VecPlan *v, BCReg k)
+{
+  cTValue *tv = proto_knumtv(v->pt, k);
+  double d = numV(tv);
+  if (!(d >= INT32_MIN && d <= INT32_MAX) || d != (int32_t)d || tvismzero(tv))
+    return 0;
+  return vec_const(v, (int32_t)d);
+}
+
+static int vec_read(VecPlan *v, int slot)
+{
+  if (slot >= v->pt->framesize) return 0;
+  if (slot < v->base && !v->slots[slot]) {
+    if (v->required[slot] == IRT_TAB) return 0;
+    v->required[slot] = IRT_NUM;
+    v->slots[slot] = vec_new(v, V_SLOT, 0, 0, 0, slot, -32767, 32767);
+  }
+  return v->slots[slot];
+}
+
+static int vec_binary(VecPlan *v, int op, int x, int y)
+{
+  VecNode *a = &v->node[x], *b = &v->node[y], *n;
+  int64_t lo, hi, l = a->lo, h = a->hi, r = b->lo, s = b->hi;
+  int ref;
+  if (!x || !y) return 0;
+  if (op == V_MOD) {
+    int k = b->imm;
+    if (b->op != V_CONST || k <= 0) return 0;
+    if (a->affine && a->slope) {
+      ref = vec_new(v, V_PHASE, x, 0, 0, k, 0, k-1);
+      if (ref) {
+        v->node[ref].slope = a->slope;
+        v->node[ref].bias = a->bias;
+      }
+      return ref;
+    }
+    return vec_new(v, V_MOD, x, 0, 0, k, 0, k-1);
+  }
+  if (op == V_ADD) { lo = l+r; hi = h+s; }
+  else if (op == V_SUB) { lo = l-s; hi = h-r; }
+  else {
+    lo = vec_min(vec_min(l*r, l*s), vec_min(h*r, h*s));
+    hi = vec_max(vec_max(l*r, l*s), vec_max(h*r, h*s));
+  }
+  if (a->affine && b->affine && (op != V_MUL || !a->slope || !b->slope)) {
+    int64_t slope = op == V_MUL ? a->slope*b->bias + b->slope*a->bias :
+                    a->slope + (op == V_ADD ? b->slope : -b->slope);
+    int64_t bias = op == V_MUL ? a->bias*b->bias :
+                   a->bias + (op == V_ADD ? b->bias : -b->bias);
+    VecNode *idx = &v->node[1];
+    if (bias < INT32_MIN || bias > INT32_MAX ||
+        slope < INT32_MIN || slope > INT32_MAX) return 0;
+    /* Intersect the entry guard with the safe domain of every affine
+    ** intermediate. Both numerators straddle zero, so division truncates
+    ** toward the interior of the interval, also for decreasing functions. */
+    if (slope) {
+      int64_t p = (INT32_MIN-bias)/slope, q = (INT32_MAX-bias)/slope;
+      idx->lo = (int32_t)vec_max(idx->lo, vec_min(p, q));
+      idx->hi = (int32_t)vec_min(idx->hi, vec_max(p, q));
+    }
+    l = idx->lo*slope+bias;
+    h = idx->hi*slope+bias;
+    ref = vec_new(v, op, x, y, 0, 0, vec_min(l,h), vec_max(l,h));
+    if (!ref) return 0;
+    n = &v->node[ref];
+    n->affine = 1;
+    n->slope = slope;
+    n->bias = bias;
+    return ref;
+  }
+  return vec_new(v, op, x, y, 0, 0, lo, hi);
+}
+
+static int vec_array(VecPlan *v, int slot, int key)
+{
+  VecNode *n;
+  int i;
+  if (key <= 0 || slot >= v->base || v->required[slot] == IRT_NUM) return -1;
+  v->required[slot] = IRT_TAB;
+  n = &v->node[key];
+  if (!n->affine || n->slope != 1 || n->bias == INT32_MIN)
+    return -1;
+  v->node[1].lo = (int32_t)vec_max(v->node[1].lo, -n->bias);
+  v->node[1].hi = (int32_t)vec_min(v->node[1].hi, LJ_MAX_ASIZE-1-n->bias);
+  for (i = 0; i < v->arrays; i++) {
+    if (v->array[i].slot == slot) {
+      int64_t distance = n->bias - v->array[i].offset;
+      if (!distance) return i;
+      /* The alias guard checks the full span, including the scalar tail.
+      ** Even the shortest eligible span covers five elements. */
+      if (distance >= -4 && distance <= 4) return -1;
+    }
+  }
+  if (i == V_ARRAYS) return -1;
+  v->array[i].slot = slot;
+  v->array[i].offset = (int)n->bias;
+  return v->arrays++;
+}
+
+static int vec_expr(VecPlan *v, BCIns ins)
+{
+  BCOp op = bc_op(ins);
+  BCReg b = bc_b(ins), c = bc_c(ins), d = bc_d(ins);
+  int x, y, kind;
+  if (op == BC_MOV) return vec_read(v, d);
+  if (op == BC_KSHORT) return vec_const(v, (int16_t)d);
+  if (op == BC_KNUM) return vec_number(v, d);
+  if (op == BC_TGETV) {
+    int array = vec_array(v, b, vec_read(v, c));
+    if (array < 0) return 0;
+    return vec_new(v, V_LOAD, 0, 0, 0, array, 0, 32767);
+  }
+  if (op < BC_ADDVN || op > BC_MODVV) return 0;
+  kind = (op - BC_ADDVN) % (BC_ADDNV - BC_ADDVN);
+  if (kind == BC_DIVVN - BC_ADDVN) return 0;
+  x = vec_read(v, b);
+  y = op >= BC_ADDVV ? vec_read(v, c) : vec_number(v, c);
+  if (op >= BC_ADDNV && op < BC_ADDVV) { int tmp = x; x = y; y = tmp; }
+  return vec_binary(v, kind == BC_MODVN-BC_ADDVN ? V_MOD : V_ADD+kind, x, y);
+}
+
+/* A test jumps on true. Convert each forward diamond to masks and phis. */
+static int vec_block(VecPlan *v, const BCIns *pc, const BCIns *end, int depth)
+{
+  while (pc < end) {
+    BCIns ins = *pc++;
+    BCOp op = bc_op(ins);
+    int dst = bc_a(ins);
+    if (op <= BC_ISNEV || op == BC_ISEQN || op == BC_ISNEN) {
+      int saved[BCMAX_A+1], left[BCMAX_A+1];
+      int x = vec_read(v, dst);
+      int y = op >= BC_ISEQN ? vec_number(v, bc_d(ins)) : vec_read(v, bc_d(ins));
+      int cond, invert, j;
+      const BCIns *right, *join, *stop;
+      if (!x || !y || depth >= 4 || pc == end || bc_op(*pc) != BC_JMP ||
+          bc_j(*pc) <= 0 || bc_j(*pc) >= end-pc) return 0;
+      right = pc+1+bc_j(*pc);
+      stop = join = right;
+      if (bc_op(right[-1]) == BC_JMP) {
+        if (bc_j(right[-1]) < 0 || bc_j(right[-1]) > end-right) return 0;
+        join += bc_j(right[-1]);
+        stop--;
+      }
+      if (op == BC_ISLT || op == BC_ISGE) { int tmp = x; x = y; y = tmp; }
+      cond = vec_new(v, op <= BC_ISGT ? V_GT : V_EQ, x, y, 0, 0, -1, 0);
+      invert = op == BC_ISGE || op == BC_ISLE || op == BC_ISNEV || op == BC_ISNEN;
+      if (!cond) return 0;
+      memcpy(saved, v->slots, sizeof(saved));
+      if (!vec_block(v, pc+1, stop, depth+1)) return 0;
+      memcpy(left, v->slots, sizeof(left));
+      memcpy(v->slots, saved, sizeof(saved));
+      if (!vec_block(v, right, join, depth+1)) return 0;
+      for (j = v->base+FORL_EXT+1; j < v->pt->framesize; j++) {
+        int a = left[j], b = v->slots[j];
+        if (a == b) continue;
+        if (!a || !b) v->slots[j] = 0;
+        else {
+          v->slots[j] = vec_new(v, V_SELECT, cond, invert ? a : b, invert ? b : a,
+                                0, vec_min(v->node[a].lo, v->node[b].lo),
+                                vec_max(v->node[a].hi, v->node[b].hi));
+          if (!v->slots[j]) return 0;
+        }
+      }
+      pc = join;
+    } else {
+      if (dst <= v->base+FORL_EXT || dst >= v->pt->framesize) return 0;
+      v->slots[dst] = vec_expr(v, ins);
+      if (!v->slots[dst]) return 0;
+    }
+  }
+  return 1;
+}
+
+/* Reserve persistent values first, then reuse registers after last use.
+** xmm0..3 are scratch and rdx remains the interpreter BASE. */
+static int vec_reg(int *until, int first, int last)
+{
+  int r;
+  for (r = V_FIRST; r < V_REGS; r++) {
+    if (until[r] < first) {
+      until[r] = last;
+      return r;
+    }
+  }
+  return 0;
+}
+
+/* A root SLOAD is relative to the function frame, not interpreter BASE.
+** Untaken paths still need the entry guards, even when no SLOAD exists. */
+static int vec_matches_ir(const VecPlan *v, const ASMState *as)
+{
+  const GCtrace *T = as->T;
+  IRRef ref;
+  for (ref = REF_FIRST; ref < as->orignins; ref++) {
+    const IRIns *ir = &T->ir[ref];
+    if (ir->o == IR_SLOAD) {
+      int slot = (int)ir->op1 - (1+LJ_FR2);
+      if (slot < 0 || slot >= v->base) continue;
+      if (v->required[slot] == IRT_TAB && !irt_istab(ir->t)) return 0;
+      if (v->required[slot] == IRT_NUM && !irt_isnum(ir->t) && !irt_isint(ir->t))
+        return 0;
+    } else if (ir->o == IR_XLOAD || ir->o == IR_XSTORE || ir->o == IR_CALLXS ||
+               ir->o == IR_CALLS) {
+      return 0;
+    } else if (ir->o == IR_NE && irt_istab(ir->t)) {
+      const IRIns *obj = &T->ir[ir->op1];
+      if (obj->o == IR_FLOAD && obj->op2 == IRFL_TAB_META) return 0;
+    }
+  }
+  return 1;
+}
+
+/* The prefix advances by four unit steps. Reject incompatible constants
+** here, retaining the runtime exactness checks for dynamic bounds. */
+static int vec_loop(const VecPlan *v, const BCIns *start, const ASMState *as)
+{
+  const ScEvEntry *s = &as->J->scev;
+  const BCIns *pc;
+  int64_t first = v->node[1].lo, last = v->node[1].hi;
+  if (mref(s->pc, const BCIns) != start || !s->dir) return 0;
+  if (irref_isk(s->step)) {
+    const IRIns *step = &as->T->ir[s->step];
+    if (step->o == IR_KINT ? step->i != 1 :
+        step->o != IR_KNUM || numV(ir_knum(step)) != 1.0) return 0;
+  }
+  if (irref_isk(s->stop)) {
+    const IRIns *stop = &as->T->ir[s->stop];
+    if (stop->o == IR_KNUM) {
+      double d = numV(ir_knum(stop));
+      if (!(d >= INT32_MIN && d <= INT32_MAX) || d != (int32_t)d ||
+          tvismzero(ir_knum(stop))) return 0;
+      last = (int32_t)d;
+    } else if (stop->o == IR_KINT) last = stop->i;
+    if (last > v->node[1].hi) return 0;
+  }
+  /* The recorder keeps only integer starts in scev. */
+  if (s->start) {
+    first = vec_max(first, as->T->ir[s->start].i);
+  } else {
+    for (pc = start-1; pc > proto_bc(v->pt); pc--) {
+      BCOp op = bc_op(*pc);
+      if (bcmode_a(op) == BCMbase && bc_a(*pc) <= (BCReg)v->base) break;
+      if (bcmode_a(op) == BCMdst && bc_a(*pc) == (BCReg)v->base) {
+        if (op == BC_KNUM) {
+          double d = numV(proto_knumtv(v->pt, bc_d(*pc)));
+          if (d != lj_vm_floor(d)) return 0;
+        }
+        break;
+      }
+    }
+  }
+  return first + 4 <= last;
+}
+
+static int vec_plan(VecPlan *v, ASMState *as)
+{
+  GCtrace *T = as->T;
+  const BCIns *end = mref(T->startpc, BCIns);
+  const BCIns *start = end+bc_j(T->startins);
+  BCIns store = end[-1];
+  int i, until[V_REGS] = {0};
+  if (end <= start+1 || end-start > V_MAX || bc_op(*start) != BC_FORI ||
+      bc_op(store) != BC_TSETV) return 0;
+  v->pt = &gcref(T->startpt)->pt;
+  v->base = bc_a(T->startins);
+  v->slots[v->base+FORL_EXT] = vec_new(v, V_INDEX, 0, 0, 0, 0, INT32_MIN, INT32_MAX);
+  if (!vec_block(v, start+1, end-1, 0)) return 0;
+  v->dest = vec_array(v, bc_b(store), vec_read(v, bc_c(store)));
+  v->value = vec_read(v, bc_a(store));
+  if (v->dest < 0 || !v->value || v->node[1].lo > v->node[1].hi) return 0;
+  if (!vec_loop(v, start, as) || !vec_matches_ir(v, as)) return 0;
+  v->node[v->value].last = V_MAX;
+  for (i = v->count; i; i--) {
+    VecNode *n = &v->node[i];
+    /* Even unused reads must prove absence of type errors and metamethods. */
+    if (!n->last && (n->op == V_LOAD || n->op == V_SLOT)) n->last = i;
+    if (!n->last || n->op == V_PHASE) continue;
+    if (!v->node[n->x].last) v->node[n->x].last = i;
+    if (!v->node[n->y].last) v->node[n->y].last = i;
+    if (!v->node[n->z].last) v->node[n->z].last = i;
+  }
+  for (i = 1; i <= v->count; i++) {
+    VecNode *n = &v->node[i];
+    if (!n->last || (n->op > V_INDEX && n->op != V_PHASE)) continue;
+    n->reg = vec_reg(until, 1, V_MAX);
+    if (n->op == V_PHASE) {
+      n->delta = vec_reg(until, 1, V_MAX);
+      n->divisor = vec_reg(until, 1, V_MAX);
+      if (!n->divisor) return 0;
+    }
+    if (!n->reg) return 0;
+  }
+  for (i = 1; i <= v->count; i++) {
+    VecNode *n = &v->node[i];
+    if (n->last && !n->reg) {
+      int reuse = n->op != V_MUL;
+      n->reg = vec_reg(until, i+reuse, n->last);
+      if (!n->reg) return 0;
+    }
+  }
+  /* Hoist masks into any registers left free by the dataflow graph. */
+  for (i = 1; i <= v->count; i++) {
+    VecNode *n = &v->node[i];
+    if (n->reg && n->op == V_MOD && !(n->imm & (n->imm-1)))
+      n->divisor = vec_reg(until, 1, V_MAX);
+  }
+  return 1;
+}
+
+static void vec_splat(dasm_State **Dst, int reg, int k)
+{
+  if (!k) {
+    | vpxor xmm(reg), xmm(reg), xmm(reg)
+  } else {
+    | mov eax, k
+    | vmovd xmm(reg), eax
+    | vpbroadcastd xmm(reg), xmm(reg)
+  }
+}
+
+/* For 0 <= x < 2^31 and s=floor(log2(k)), rounding the reciprocal up
+** introduces less than 1/k error, so the high product gives floor(x/k).
+** For negative x use k-1-(~x % k), including INT_MIN. */
+static void vec_mod(dasm_State **Dst, int r, int x, int k, int sign)
+{
+  int shift = 31 - __builtin_clz((unsigned)k);
+  uint64_t scale = (uint64_t)1 << (32+shift);
+  if (!(k & (k-1))) {
+    vec_splat(Dst, 0, k-1);
+    | vpand xmm(r), xmm(x), xmm0
+    return;
+  }
+  if (sign) {
+    | vpsrad xmm3, xmm(x), 31
+    | vpxor xmm(r), xmm(x), xmm3
+    x = r;
+  }
+  vec_splat(Dst, 0, (int)((scale+k-1)/k));
+  | vpsrlq xmm1, xmm(x), 32
+  | vpmuludq xmm2, xmm(x), xmm0
+  | vpmuludq xmm1, xmm1, xmm0
+  | vpsrlq xmm2, xmm2, 32+shift
+  | vpsrlq xmm1, xmm1, 32+shift
+  | vpsllq xmm1, xmm1, 32
+  | vpor xmm2, xmm2, xmm1
+  vec_splat(Dst, 0, k);
+  | vpmulld xmm2, xmm2, xmm0
+  | vpsubd xmm(r), xmm(x), xmm2
+  if (sign) {
+    | vpand xmm0, xmm0, xmm3
+    | vpxor xmm(r), xmm(r), xmm3
+    | vpaddd xmm(r), xmm(r), xmm0
+  }
+}
+
+static void vec_index(dasm_State **Dst, int r)
+{
+  | vmovd xmm(r), r8d
+  | vpbroadcastd xmm(r), xmm(r)
+  | mov64 rax, 0x0000000100000000ULL
+  | vmovq xmm0, rax
+  | mov64 rax, 0x0000000300000002ULL
+  | vpinsrq xmm0, xmm0, rax, 1
+  | vpaddd xmm(r), xmm(r), xmm0
+}
+
+static void vec_exact(dasm_State **Dst, int slot, int reg)
+{
+  | vmovq xmm0, qword [rdx+slot*8]
+  | vcvttsd2si Rd(reg), xmm0
+  | vcvtsi2sd xmm1, xmm1, Rd(reg)
+  | vmovq rax, xmm1
+  | cmp rax, [rdx+slot*8]
+  | jne >9
+}
+
+static void vec_setup(dasm_State **Dst, VecPlan *v)
+{
+  int i;
+  vec_exact(Dst, v->base+FORL_IDX, RID_R8D);
+  vec_exact(Dst, v->base+FORL_STOP, RID_R9D);
+  | mov64 rax, 0x3ff0000000000000ULL
+  | cmp [rdx+(v->base+FORL_STEP)*8], rax
+  | jne >9
+  | cmp r8d, v->node[1].lo
+  | jl >9
+  | cmp r9d, v->node[1].hi
+  | jg >9
+  | movsxd r8, r8d
+  | movsxd r9, r9d
+  | lea rax, [r8+4]
+  | cmp rax, r9
+  | jg >9
+  for (i = 1; i <= v->count; i++) {
+    VecNode *n = &v->node[i];
+    int r = n->reg;
+    if (!r) continue;
+    if (n->op == V_CONST) vec_splat(Dst, r, n->imm);
+    if (n->op == V_INDEX) vec_index(Dst, r);
+    if (n->op == V_MOD && n->divisor) vec_splat(Dst, n->divisor, n->imm-1);
+    if (n->op == V_SLOT) {
+      vec_exact(Dst, n->imm, RID_R12D);
+      | cmp r12d, n->lo
+      | jl >9
+      | cmp r12d, n->hi
+      | jg >9
+      | vmovd xmm(r), r12d
+      | vpbroadcastd xmm(r), xmm(r)
+    }
+    if (n->op == V_PHASE) {
+      int k = n->imm;
+      int delta = (int)((4*n->slope)%k);
+      vec_index(Dst, r);
+      if (n->slope != 1) {
+        vec_splat(Dst, 0, (int)n->slope);
+        | vpmulld xmm(r), xmm(r), xmm0
+      }
+      if (n->bias) {
+        vec_splat(Dst, 0, (int)n->bias);
+        | vpaddd xmm(r), xmm(r), xmm0
+      }
+      vec_mod(Dst, r, r, k, v->node[n->x].lo < 0);
+      vec_splat(Dst, n->delta, delta < 0 ? delta+k : delta);
+      vec_splat(Dst, n->divisor, k);
+    }
+  }
+}
+
+static const int vec_base[V_ARRAYS] = { RID_R10D, RID_R11D, RID_ECX };
+
+static void vec_arrays(dasm_State **Dst, VecPlan *v)
+{
+  int i, j;
+  for (i = 0; i < v->arrays; i++) {
+    VecArray *a = &v->array[i];
+    int r = vec_base[i];
+    | mov Rq(r), [rdx+a->slot*8]
+    | mov rax, Rq(r)
+    | sar rax, 47
+    | cmp eax, (int32_t)LJ_TTAB
+    | jne >9
+    | shl Rq(r), 17
+    | shr Rq(r), 17
+    | cmp qword [Rq(r)+offsetof(GCtab, metatable)], 0
+    | jne >9
+    | lea rax, [r8+a->offset]
+    | test rax, rax
+    | js >9
+    | lea rax, [r9+a->offset]
+    | mov r12d, [Rq(r)+offsetof(GCtab, asize)]
+    | cmp rax, r12
+    | jae >9
+    | mov Rq(r), [Rq(r)+offsetof(GCtab, array)]
+    | mov rax, a->offset
+    | lea Rq(r), [Rq(r)+rax*8]
+  }
+  if (v->arrays > 1) {
+    | mov r12, r9
+    | sub r12, r8
+    | lea r12, [r12*8+8]
+    for (i = 1; i < v->arrays; i++) {
+      for (j = 0; j < i; j++) {
+        | mov rax, Rq(vec_base[i])
+        | sub rax, Rq(vec_base[j])
+        if (v->array[i].offset == v->array[j].offset) {
+          | jz >3
+        }
+        | jns >1
+        | neg rax
+        |1:
+        | cmp rax, r12
+        | jb >9
+        |3:
+      }
+    }
+  }
+  | sub r9, 4
+}
+
+static void vec_body(dasm_State **Dst, VecPlan *v)
+{
+  int i, dest = vec_base[v->dest];
+  |2:
+  for (i = 1; i <= v->count; i++) {
+    VecNode *n = &v->node[i], *a = &v->node[n->x], *b = &v->node[n->y];
+    int r = n->reg, x = a->reg, y = b->reg;
+    if (!r) continue;
+    switch (n->op) {
+    case V_LOAD:
+      | vmovdqu ymm0, [Rq(vec_base[n->imm])+r8*8]
+      | vcvttpd2dq xmm(r), ymm0
+      | vcvtdq2pd ymm1, xmm(r)
+      | vpcmpeqq ymm1, ymm1, ymm0
+      | vpmovmskb eax, ymm1
+      | cmp eax, -1
+      | jne >8
+      | vpsrld xmm0, xmm(r), 15
+      | vptest xmm0, xmm0
+      | jnz >8
+      break;
+    case V_ADD:
+      | vpaddd xmm(r), xmm(x), xmm(y)
+      break;
+    case V_SUB:
+      | vpsubd xmm(r), xmm(x), xmm(y)
+      break;
+    case V_MUL:
+      | vpmulld xmm(r), xmm(x), xmm(y)
+      if ((a->lo < 0 && b->lo <= 0 && b->hi >= 0) ||
+          (b->lo < 0 && a->lo <= 0 && a->hi >= 0)) {
+        /* A negative factor times zero must stay -0. */
+        | vpxor xmm0, xmm0, xmm0
+        | vpcmpeqd xmm0, xmm0, xmm(r)
+        | vpor xmm1, xmm(x), xmm(y)
+        | vpsrad xmm1, xmm1, 31
+        | vptest xmm0, xmm1
+        | jnz >8
+      }
+      break;
+    case V_MOD:
+      if (n->divisor) {
+        | vpand xmm(r), xmm(x), xmm(n->divisor)
+      } else {
+        vec_mod(Dst, r, x, n->imm, a->lo < 0);
+      }
+      break;
+    case V_EQ:
+      | vpcmpeqd xmm(r), xmm(x), xmm(y)
+      break;
+    case V_GT:
+      | vpcmpgtd xmm(r), xmm(x), xmm(y)
+      break;
+    case V_SELECT:
+      | vpand xmm0, xmm(x), xmm(y)
+      | vpandn xmm1, xmm(x), xmm(v->node[n->z].reg)
+      | vpor xmm(r), xmm0, xmm1
+      break;
+    }
+  }
+  | vcvtdq2pd ymm0, xmm(v->node[v->value].reg)
+  | vmovdqu [Rq(dest)+r8*8], ymm0
+  for (i = 1; i <= v->count; i++) {
+    VecNode *n = &v->node[i];
+    int r = n->reg;
+    if (!r) continue;
+    if (n->op == V_PHASE) {
+      | vpaddd xmm(r), xmm(r), xmm(n->delta)
+      | vpsubd xmm0, xmm(r), xmm(n->divisor)
+      | vpminud xmm(r), xmm(r), xmm0
+    } else if (n->op == V_INDEX) {
+      vec_splat(Dst, 0, 4);
+      | vpaddd xmm(r), xmm(r), xmm0
+    }
+  }
+  | add r8, 4
+  | cmp r8, r9
+  | jle <2
+  |8:
+  | vcvtsi2sd xmm0, xmm0, r8d
+  | vmovq qword [rdx+(v->base+FORL_IDX)*8], xmm0
+  | vmovq qword [rdx+(v->base+FORL_EXT)*8], xmm0
+}
+
+static void vec_emit(dasm_State **Dst, VecPlan *v)
+{
+#if LJ_ABI_BRANCH_TRACK
+  |.byte 0xf3, 0x0f, 0x1e, 0xfa  // endbr64
+#endif
+  /* BC_JLOOP already saves r12 and xmm6..15 on Win64. Keep the VM's
+  ** aligned frame intact and leave DISPATCH (rbx) and BASE (rdx) live. */
+  vec_setup(Dst, v);
+  vec_arrays(Dst, v);
+  vec_body(Dst, v);
+  |9:
+  | vzeroupper
+}
+
+static LJ_NOINLINE uint16_t vec_compile(ASMState *as)
+{
+  VecPlan plan = {0};
+  dasm_State state = {0}, *D = &state;
+  int labels[10], buf[4096];
+  size_t size;
+  if (!vec_plan(&plan, as)) return 0;
+  state.maxsection = 1;
+  state.lglabels = labels;
+  state.lgsize = sizeof(labels);
+  state.sections[0].buf = buf;
+  state.sections[0].bsize = sizeof(buf);
+  state.sections[0].epos = sizeof(buf)/sizeof(int)-DASM_MAXSECPOS;
+  dasm_setup(&D, vec_actions);
+  vec_emit(&D, &plan);
+  if (dasm_link(&D, &size) || size > (size_t)(as->mcp-as->mclim) ||
+      size + (as->mctoporig-as->mcp) > UINT16_MAX) return 0;
+  if (dasm_encode(&D, as->mcp-size)) return 0;
+  return (uint16_t)size;
+}
+
+static uint16_t vec_prefix(ASMState *as)
+{
+  /* The scalar head can consume part of the assembler red zone. */
+  if (as->mcp <= as->mclim || as->parent || !as->loopref ||
+      bc_op(as->T->startins) != BC_FORL || !__builtin_cpu_supports("avx2"))
+    return 0;
+  return vec_compile(as);
+}

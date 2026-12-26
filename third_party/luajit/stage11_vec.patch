@@ -1,0 +1,61 @@
+--- a/src/lj_jit.h
++++ b/src/lj_jit.h
+@@ -269,6 +269,9 @@
+   ASMFunction mcauth;	/* Start of machine code, with ptr auth applied. */
+ #endif
+   MSize mcloop;		/* Offset of loop start in machine code. */
++#if LJ_TARGET_X64 && LJ_GC64 && !LJ_DUALNUM && LJ_ABI_WIN
++  uint16_t vecprefix;   /* Bytes before the scalar trace head. */
++#endif
+   uint16_t nchild;	/* Number of child traces (root trace only). */
+   uint16_t spadjust;	/* Stack pointer adjustment (offset in bytes). */
+   TraceNo1 traceno;	/* Trace number. */
+--- a/src/lj_asm.c
++++ b/src/lj_asm.c
+@@ -2464,6 +2464,10 @@
+   else
+     as->oddspill = 0;
+ }
++
++#if LJ_TARGET_X64 && LJ_GC64 && !LJ_DUALNUM && LJ_ABI_WIN
++#include "lj_opt_vec.h"
++#endif
+ 
+ /* -- Assembler core ------------------------------------------------------ */
+ 
+@@ -2623,6 +2627,11 @@
+   if (as->freeset != RSET_ALL)
+     lj_trace_err(as->J, LJ_TRERR_BADRA);  /* Ouch! Should never happen. */
+ 
++#if LJ_TARGET_X64 && LJ_GC64 && !LJ_DUALNUM && LJ_ABI_WIN
++  /* Prepend before calculating loop and snapshot offsets from mcp. */
++  T->vecprefix = vec_prefix(as);
++  as->mcp -= T->vecprefix;
++#endif
+   /* Set trace entry point before fixing up tail to allow link to self. */
+   T->mcode = as->mcp;
+   T->mcloop = as->mcloop ? (MSize)((char *)as->mcloop - (char *)as->mcp) : 0;
+--- a/src/lj_asm_x86.h
++++ b/src/lj_asm_x86.h
+@@ -3144,6 +3144,9 @@
+ #endif
+   if (len > 5 && p[len-5] == XI_JMP && p+len-6 + *(int32_t *)(p+len-4) == px)
+     *(int32_t *)(p+len-4) = jmprel(J, p+len, target);
++#if LJ_TARGET_X64 && LJ_GC64 && !LJ_DUALNUM && LJ_ABI_WIN
++  p += T->vecprefix;  /* The scalar instruction decoder does not handle VEX. */
++#endif
+   /* Do not patch parent exit for a stack check. Skip beyond vmstate update. */
+   for (; p < pe; p += asm_x86_inslen(p)) {
+     intptr_t ofs = LJ_GC64 ? (p[0] & 0xf0) == 0x40 : LJ_64;
+--- a/src/lib_jit.c
++++ b/src/lib_jit.c
+@@ -289,6 +289,9 @@
+     setintfield(L, t, "nk", REF_BIAS - (int32_t)T->nk);
+     setintfield(L, t, "link", T->link);
+     setintfield(L, t, "nexit", T->nsnap);
++#if LJ_TARGET_X64 && LJ_GC64 && !LJ_DUALNUM && LJ_ABI_WIN
++    setintfield(L, t, "vecprefix", T->vecprefix);
++#endif
+     setstrV(L, L->top++, lj_str_newz(L, jit_trlinkname[T->linktype]));
+     lua_setfield(L, -2, "linktype");
+     /* There are many more fields. Add them only when needed. */

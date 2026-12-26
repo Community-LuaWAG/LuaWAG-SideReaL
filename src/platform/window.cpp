@@ -578,7 +578,9 @@ display_rect window::get_display_work_area() const {
     return out;
 }
 
+#if defined(WAG_HAVE_SDL3)
 namespace { void gamepad_shutdown() noexcept; }
+#endif
 
 void window::destroy() {
 #if defined(WAG_HAVE_SDL3)

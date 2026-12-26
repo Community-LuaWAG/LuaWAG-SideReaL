@@ -542,7 +542,7 @@ public:
     [[nodiscard]] platform::window& window() noexcept;
 
     /// 渲染器。所有权在本实例。
-    [[nodiscard]] draw::renderer& renderer() noexcept;
+    [[nodiscard]] draw::renderer& renderer() noexcept { return renderer_; }
 
     /// 脚本状态。所有权在本实例。
     [[nodiscard]] script::state& script() noexcept;
@@ -603,7 +603,7 @@ public:
     // -------------------------------------------------------------------------
 
     /// 绘制是否被允许（脚本交界的相位守卫读它）。
-    [[nodiscard]] bool draws_allowed() const noexcept;
+    [[nodiscard]] bool draws_allowed() const noexcept { return draws_allowed_; }
 
     /// 热重载闸门：为 true 时帧管线拒绝推进。
     [[nodiscard]] bool reloading() const noexcept { return reloading_; }
@@ -832,6 +832,7 @@ private:
     ///   不依赖它们的定义"同时成立。
     struct impl;
     impl* impl_ = nullptr;
+    draw::renderer& renderer_;  ///< Alias for impl_->rend so FFI draws can inline the accessor.
 };
 
 // -----------------------------------------------------------------------------

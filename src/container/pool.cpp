@@ -104,6 +104,11 @@ container* container_pool::try_allocate(handle& out) noexcept {
 
     slot_meta& m = meta_[idx];
     m.state = 1; // 存活
+    const auto word = idx >> 6;
+    const auto bit = std::uint64_t{1} << (idx & 63u);
+    live_bits_[word] |= bit;
+    occupied_bits_[word] |= bit;
+    if (word > max_occupied_word_) max_occupied_word_ = word;
 
     container& c = data_[idx];
     reset_container(c);
@@ -114,6 +119,8 @@ container* container_pool::try_allocate(handle& out) noexcept {
     }
 
     out = make_handle(pool_id_, idx, m.gen);
+    ++all_epoch_;
+    ++pose_epoch_;
     check_warning_();
     return &c;
 }
@@ -131,52 +138,15 @@ std::string container_pool::full_message() const {
     return pool_full_message(name_, alive_);
 }
 
-container* container_pool::try_get(handle h) noexcept {
-    if (h == invalid_handle) {
-        return nullptr;
-    }
-    if (handle_pool(h) != pool_id_) {
-        return nullptr;
-    }
-    const std::uint32_t idx = handle_index(h);
-    if (idx >= pool_capacity) {
-        return nullptr;
-    }
-    const slot_meta& m = meta_[idx];
-    if (m.state != 1) {
-        return nullptr;
-    }
-    if (m.gen != handle_gen(h)) {
-        return nullptr;
-    }
-    return &data_[idx];
-}
-
-handle_failure container_pool::probe(handle h) const noexcept {
- // 【分支顺序必须与 get() 完全一致】否则同一个坏句柄在交界处与深层
- // 会得到两种说法：深层说"已销毁"，交界处说"代号不匹配"。
-    if (h == invalid_handle) {
-        return handle_failure::invalid_handle;
-    }
-    if (handle_pool(h) != pool_id_) {
-        return handle_failure::bad_pool;
-    }
-    const std::uint32_t idx = handle_index(h);
-    if (idx >= pool_capacity) {
-        return handle_failure::bad_index;
-    }
-    const slot_meta& m = meta_[idx];
-    if (m.state != 1) {
-        return handle_failure::dead;
-    }
-    if (m.gen != handle_gen(h)) {
-        return handle_failure::stale_generation;
-    }
-    return handle_failure::none;
-}
-
 container* container_pool::get(handle h) {
-    container* c = try_get(h);
+    const container* c = get_const_(h);
+    ++all_epoch_;
+    ++pose_epoch_;
+    return const_cast<container*>(c);
+}
+
+const container* container_pool::get_const_(handle h) const {
+    const container* c = try_get_const(h);
     if (c != nullptr) {
         return c;
     }
@@ -200,7 +170,7 @@ container* container_pool::get(handle h) {
 
 void container_pool::kill(handle h) {
  // 经 get 校验：无效句柄在这里就 L3，不会静默漏过
-    (void)get(h);
+    (void)get_const_(h);
     const std::uint32_t idx = handle_index(h);
 
     slot_meta& m = meta_[idx];
@@ -209,28 +179,35 @@ void container_pool::kill(handle h) {
         fail_internal("容器被重复销毁：池「" + name_ + "」，下标 " +
                       std::to_string(idx) + "（同一帧 kill 两次）");
     }
-    m.state = 2;
     dead_.push_back(idx);
+    m.state = 2;
+    ++all_epoch_;
+    live_bits_[idx >> 6] &= ~(std::uint64_t{1} << (idx & 63u));
  // alive_ 不变：标记 dead 的槽在帧末回收前仍然占用
 }
 
 object_counts container_pool::count_objects(
     std::optional<std::uint8_t> group) const noexcept {
+    if (alive_ == 0) return {};
     object_counts n;
-    for (std::uint32_t i = 0; i < pool_capacity; ++i) {
-        const std::uint8_t st = meta_[i].state;
-        if (st == 0) {
-            continue;
-        }
-        const container& c = data_[i];
-        if (group && c.group != *group) {
-            continue;
-        }
-        ++n.occupied;
-        if (st == 1) {
-            ++n.live;
-            if (c.visible != 0 && c.img != 0) {
-                ++n.renderable;
+    if (!group) {
+        n.occupied = alive_;
+        n.live = alive_ - static_cast<std::uint32_t>(dead_.size());
+        for_each_live([&n](const container& c) {
+            n.renderable += c.visible != 0 && c.img != 0;
+        });
+        return n;
+    }
+    for (std::uint32_t w = 0; w <= max_occupied_word_; ++w) {
+        for (auto bits = occupied_bits_[w]; bits != 0; bits &= bits - 1) {
+            const auto bit = static_cast<std::uint32_t>(std::countr_zero(bits));
+            const container& c = data_[64u * w + bit];
+            if (c.group != *group) continue;
+
+            ++n.occupied;
+            if ((live_bits_[w] & (std::uint64_t{1} << bit)) != 0) {
+                ++n.live;
+                n.renderable += c.visible != 0 && c.img != 0;
             }
         }
     }
@@ -258,6 +235,10 @@ object_counts container_pool_set::count_objects_all(
 }
 
 void container_pool::recycle_dead(std::vector<recycled_record>* out) {
+    if (!dead_.empty()) {
+        ++all_epoch_;
+        ++pose_epoch_;
+    }
     for (const std::uint32_t idx : dead_) {
         slot_meta& m = meta_[idx];
         if (out != nullptr) {
@@ -268,9 +249,13 @@ void container_pool::recycle_dead(std::vector<recycled_record>* out) {
         m.state = 0;
         m.gen = next_gen(m.gen);
         free_.push_back(idx);
+        occupied_bits_[idx >> 6] &= ~(std::uint64_t{1} << (idx & 63u));
         --alive_;
     }
     dead_.clear();
+    while (max_occupied_word_ > 0 && occupied_bits_[max_occupied_word_] == 0) {
+        --max_occupied_word_;
+    }
     check_warning_();
 }
 
@@ -332,24 +317,21 @@ container* container_pool_set::get(handle h) {
     return pools_[id]->get(h);
 }
 
-container* container_pool_set::try_get(handle h) noexcept {
-    const std::uint32_t id = handle_pool(h);
-    if (id >= pools_.size()) {
-        return nullptr;
-    }
-    return pools_[id]->try_get(h);
+const container* container_pool_set::try_get_const(handle h) const noexcept {
+    const auto id = handle_pool(h);
+    return id < pools_.size() ? pools_[id]->try_get_const(h) : nullptr;
 }
 
-handle_failure container_pool_set::probe(handle h) const noexcept {
- // 【与 try_get 同构，只是把"没有"换成"为什么没有"】
-    if (h == invalid_handle) {
-        return handle_failure::invalid_handle;
-    }
-    const std::uint32_t id = handle_pool(h);
-    if (id >= pools_.size()) {
-        return handle_failure::bad_pool;
-    }
-    return pools_[id]->probe(h);
+std::uint64_t container_pool_set::all_epoch_sum() const noexcept {
+    std::uint64_t total = 0;
+    for (const auto& p : pools_) total += p->all_epoch();
+    return total;
+}
+
+std::uint64_t container_pool_set::pose_epoch_sum() const noexcept {
+    std::uint64_t total = 0;
+    for (const auto& p : pools_) total += p->pose_epoch();
+    return total;
 }
 
 void container_pool_set::kill(handle h) {

@@ -130,11 +130,9 @@ void renderer::render_occluder_mask_() {
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    struct inst {
-        float x, y, w, h, rot, trans;
-        std::uint8_t depth;
-    };
-    std::vector<inst> list;
+    using inst = occluder_instance;
+    auto& list = occluder_instances_;
+    list.clear();
     for (const auto& kv : occluder_pools_) {
         kv.second.for_each_live([&list](const light::occluder& o) {
             list.push_back(inst{o.x, o.y, o.w, o.h, o.rot,
@@ -249,10 +247,10 @@ void renderer::debug_mask_selftest_() {
         return;
     }
     const char* env = std::getenv("WAG_MASK_SELFTEST");
+    done = true;
     if (env == nullptr || env[0] == '\0' || env[0] == '0') {
         return;
     }
-    done = true;
 
     const std::string pool = "__mask_selftest";
     if (!light_occluders_new(pool)) {

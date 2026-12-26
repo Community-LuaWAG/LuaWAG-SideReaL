@@ -116,12 +116,14 @@ const entry kEntries[] = {
     {"glUniform4f", reinterpret_cast<generic_fn*>(&gl_api::uniform_4f)},
     {"glUniformMatrix3fv", reinterpret_cast<generic_fn*>(&gl_api::uniform_matrix_3fv)},
 
-    // ---- 纹理（8）----
+    // ---- 纹理（10）----
     {"glGenTextures", reinterpret_cast<generic_fn*>(&gl_api::gen_textures)},
     {"glBindTexture", reinterpret_cast<generic_fn*>(&gl_api::bind_texture)},
     {"glDeleteTextures", reinterpret_cast<generic_fn*>(&gl_api::delete_textures)},
     {"glTexImage2D", reinterpret_cast<generic_fn*>(&gl_api::tex_image_2d)},
     {"glTexSubImage2D", reinterpret_cast<generic_fn*>(&gl_api::tex_sub_image_2d)},
+    {"glTexImage3D", reinterpret_cast<generic_fn*>(&gl_api::tex_image_3d)},
+    {"glTexSubImage3D", reinterpret_cast<generic_fn*>(&gl_api::tex_sub_image_3d)},
     {"glTexParameteri", reinterpret_cast<generic_fn*>(&gl_api::tex_parameter_i)},
     {"glPixelStorei", reinterpret_cast<generic_fn*>(&gl_api::pixel_store_i)},
     {"glActiveTexture", reinterpret_cast<generic_fn*>(&gl_api::active_texture)},
@@ -129,16 +131,19 @@ const entry kEntries[] = {
     // ---- 诊断（1）----
     {"glGetError", reinterpret_cast<generic_fn*>(&gl_api::get_error)},
 
-    // ---- 帧缓冲对象与 blit（6）----
+    // ---- 帧缓冲、图层复制与 blit（8）----
     {"glGenFramebuffers", reinterpret_cast<generic_fn*>(&gl_api::gen_framebuffers)},
     {"glBindFramebuffer", reinterpret_cast<generic_fn*>(&gl_api::bind_framebuffer)},
     {"glFramebufferTexture2D", reinterpret_cast<generic_fn*>(&gl_api::framebuffer_texture_2d)},
+    {"glFramebufferTextureLayer", reinterpret_cast<generic_fn*>(&gl_api::framebuffer_texture_layer)},
     {"glCheckFramebufferStatus", reinterpret_cast<generic_fn*>(&gl_api::check_framebuffer_status)},
     {"glDeleteFramebuffers", reinterpret_cast<generic_fn*>(&gl_api::delete_framebuffers)},
     {"glBlitFramebuffer", reinterpret_cast<generic_fn*>(&gl_api::blit_framebuffer)},
+    {"glCopyTexSubImage3D", reinterpret_cast<generic_fn*>(&gl_api::copy_tex_sub_image_3d)},
 
     // ---- 提交与混合（4）----
     {"glDrawArrays", reinterpret_cast<generic_fn*>(&gl_api::draw_arrays)},
+    {"glMultiDrawArrays", reinterpret_cast<generic_fn*>(&gl_api::multi_draw_arrays)},
     {"glDrawArraysInstanced", reinterpret_cast<generic_fn*>(&gl_api::draw_arrays_instanced)},
     {"glVertexAttribDivisor", reinterpret_cast<generic_fn*>(&gl_api::vertex_attrib_divisor)},
     {"glDrawElements", reinterpret_cast<generic_fn*>(&gl_api::draw_elements)},
@@ -264,16 +269,21 @@ wag::draw::gl_api::pfn_delete_textures wag::draw::gl_api::delete_textures = null
 wag::draw::gl_api::pfn_get_error wag::draw::gl_api::get_error = nullptr;
 wag::draw::gl_api::pfn_tex_image_2d wag::draw::gl_api::tex_image_2d = nullptr;
 wag::draw::gl_api::pfn_tex_sub_image_2d wag::draw::gl_api::tex_sub_image_2d = nullptr;
+wag::draw::gl_api::pfn_tex_image_3d wag::draw::gl_api::tex_image_3d = nullptr;
+wag::draw::gl_api::pfn_tex_sub_image_3d wag::draw::gl_api::tex_sub_image_3d = nullptr;
 wag::draw::gl_api::pfn_tex_parameter_i wag::draw::gl_api::tex_parameter_i = nullptr;
 wag::draw::gl_api::pfn_pixel_store_i wag::draw::gl_api::pixel_store_i = nullptr;
 wag::draw::gl_api::pfn_active_texture wag::draw::gl_api::active_texture = nullptr;
 wag::draw::gl_api::pfn_gen_framebuffers wag::draw::gl_api::gen_framebuffers = nullptr;
 wag::draw::gl_api::pfn_bind_framebuffer wag::draw::gl_api::bind_framebuffer = nullptr;
 wag::draw::gl_api::pfn_framebuffer_texture_2d wag::draw::gl_api::framebuffer_texture_2d = nullptr;
+wag::draw::gl_api::pfn_framebuffer_texture_layer wag::draw::gl_api::framebuffer_texture_layer = nullptr;
 wag::draw::gl_api::pfn_check_framebuffer_status wag::draw::gl_api::check_framebuffer_status = nullptr;
 wag::draw::gl_api::pfn_delete_framebuffers wag::draw::gl_api::delete_framebuffers = nullptr;
 wag::draw::gl_api::pfn_blit_framebuffer wag::draw::gl_api::blit_framebuffer = nullptr;
+wag::draw::gl_api::pfn_copy_tex_sub_image_3d wag::draw::gl_api::copy_tex_sub_image_3d = nullptr;
 wag::draw::gl_api::pfn_draw_arrays wag::draw::gl_api::draw_arrays = nullptr;
+wag::draw::gl_api::pfn_multi_draw_arrays wag::draw::gl_api::multi_draw_arrays = nullptr;
 wag::draw::gl_api::pfn_draw_arrays_instanced wag::draw::gl_api::draw_arrays_instanced = nullptr;
 wag::draw::gl_api::pfn_vertex_attrib_divisor wag::draw::gl_api::vertex_attrib_divisor = nullptr;
 wag::draw::gl_api::pfn_draw_elements wag::draw::gl_api::draw_elements = nullptr;

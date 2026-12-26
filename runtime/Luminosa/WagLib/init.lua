@@ -27,11 +27,13 @@
 --      "可以开始跑"在引擎看来是两个不同的状态。
 -- =============================================================================
 
+local loaded, load_mod = pcall(require, "WagLib.load")
+rawset(_G, "__wag_object_publish", nil)
+if not loaded then error(load_mod, 0) end
 local harden = require("WagLib.harden")
 local hooks_mod = require("WagLib.hooks")
 local boot_mod = require("WagLib.boot")
 local vocab = require("WagLib.vocab")
-local load_mod = require("WagLib.load")
 
 -- -----------------------------------------------------------------------------
 --  记录：引导脚本已经开始跑

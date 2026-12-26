@@ -25,6 +25,8 @@
 #include "container/container.hpp"
 #include "container/side_table.hpp"
 
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <optional>
 #include <memory>
@@ -100,7 +102,33 @@ public:
     [[nodiscard]] std::string full_message() const;
 
     /// 查询；句柄无效 ⇒ nullptr（不报错）。
-    [[nodiscard]] container* try_get(handle h) noexcept;
+    [[nodiscard]] container* try_get(handle h) noexcept {
+        const container* c = try_get_const(h);
+        if (c != nullptr) {
+            ++all_epoch_;
+            ++pose_epoch_;
+        }
+        return const_cast<container*>(c);
+    }
+    [[nodiscard]] const container* try_get_const(handle h) const noexcept {
+        if (h == invalid_handle) {
+            return nullptr;
+        }
+        if (handle_pool(h) != pool_id_) {
+            return nullptr;
+        }
+        const std::uint32_t idx = handle_index(h);
+        if (idx >= pool_capacity) {
+            return nullptr;
+        }
+        return try_get_slot(idx, handle_gen(h));
+    }
+    [[nodiscard]] const container* try_get_slot(std::uint32_t index,
+                                                std::uint32_t gen) const noexcept {
+        return (meta_[index].state == 1 && meta_[index].gen == gen) ? &data_[index] : nullptr;
+    }
+    [[nodiscard]] std::uint64_t all_epoch() const noexcept { return all_epoch_; }
+    [[nodiscard]] std::uint64_t pose_epoch() const noexcept { return pose_epoch_; }
 
     /// 查询；句柄无效 ⇒ L3（旧句柄被使用必须报错）。
     [[nodiscard]] container* get(handle h);
@@ -111,7 +139,26 @@ public:
     ///   （0 → 池不符 → 下标越界 → 已销毁 → 代号不匹配），
     ///   否则同一个坏句柄在交界处与深层会得到两种说法。
     ///   两者同步的责任写在这里：改 `get()` 的分支顺序时，必须同改本函数。
-    [[nodiscard]] handle_failure probe(handle h) const noexcept;
+    [[nodiscard]] handle_failure probe(handle h) const noexcept {
+        if (h == invalid_handle) {
+            return handle_failure::invalid_handle;
+        }
+        if (handle_pool(h) != pool_id_) {
+            return handle_failure::bad_pool;
+        }
+        const std::uint32_t idx = handle_index(h);
+        if (idx >= pool_capacity) {
+            return handle_failure::bad_index;
+        }
+        const slot_meta& m = meta_[idx];
+        if (m.state != 1) {
+            return handle_failure::dead;
+        }
+        if (m.gen != handle_gen(h)) {
+            return handle_failure::stale_generation;
+        }
+        return handle_failure::none;
+    }
 
     /// 标记 dead（**不回收**）。句柄无效 ⇒ L3。
     /// 【为什么不在这里回收】本帧内仍视为"占用"，
@@ -152,17 +199,22 @@ public:
 
     /// 遍历存活容器（渲染发射用）。
     /// 【口径】只回调 state == 1 的槽；dead（待回收）与空闲都不算。
-    /// 【代价】O(池容量) 的扫描（32767）；这是第一版，之后可以换成存活链表。
+    /// 按槽下标递增，保留同层同 z 的绘制顺序。
     template <typename Fn>
     void for_each_live(Fn&& fn) const {
-        for (std::uint32_t i = 0; i < pool_capacity; ++i) {
-            if (meta_[i].state == 1) {
-                fn(data_[i]);
+        if (alive_ == 0) return;
+        for (std::uint32_t w = 0; w <= max_occupied_word_; ++w) {
+            for (auto bits = live_bits_[w]; bits != 0; bits &= bits - 1) {
+                const auto idx = 64u * w + static_cast<std::uint32_t>(std::countr_zero(bits));
+                fn(data_[idx]);
             }
         }
     }
 
 private:
+    [[nodiscard]] const container* get_const_(handle h) const;
+    std::uint64_t all_epoch_ = 0;
+    std::uint64_t pose_epoch_ = 0;
     struct slot_meta {
         std::uint32_t gen = 1;   ///< 该槽当前代号（从 1 起；见 container.hpp）
         std::uint8_t state = 0;  ///< 0 空闲 / 1 存活 / 2 已标记 dead
@@ -177,6 +229,10 @@ private:
     std::vector<slot_meta> meta_;      ///< 与 data_ 同长
     std::vector<std::uint32_t> free_;  ///< 空闲下标（栈）
     std::vector<std::uint32_t> dead_;  ///< 本帧标记 dead 的下标（帧末回收）
+    static constexpr std::uint32_t bit_word_count = (pool_capacity + 63u) / 64u;
+    std::array<std::uint64_t, bit_word_count> live_bits_{};
+    std::array<std::uint64_t, bit_word_count> occupied_bits_{};
+    std::uint32_t max_occupied_word_ = 0;
     std::uint32_t alive_ = 0;          ///< 存活数 = 存活 + 已标记 dead
     std::uint32_t peak_ = 0;           ///< 历史峰值（诊断）
     std::uint32_t warn_entries_ = 0;   ///< 进入 80% 区间的次数（诊断）
@@ -204,10 +260,28 @@ public:
     /// 按句柄路由；无效 ⇒ nullptr（不报错）。
     /// 【为什么需要它】Lua 侧要回答"这个句柄还活着吗"，那是**正常查询**，
     ///   不是错误（脚本完全可能持有已销毁的句柄去问一句）。
-    [[nodiscard]] container* try_get(handle h) noexcept;
+    [[nodiscard]] container* try_get(handle h) noexcept {
+        const std::uint32_t id = handle_pool(h);
+        if (id >= pools_.size()) {
+            return nullptr;
+        }
+        return pools_[id]->try_get(h);
+    }
+    [[nodiscard]] const container* try_get_const(handle h) const noexcept;
+    [[nodiscard]] std::uint64_t all_epoch_sum() const noexcept;
+    [[nodiscard]] std::uint64_t pose_epoch_sum() const noexcept;
 
     /// 按句柄路由并回答失效**原因**（见 `container_pool::probe`）。**不报错、不改状态。**
-    [[nodiscard]] handle_failure probe(handle h) const noexcept;
+    [[nodiscard]] handle_failure probe(handle h) const noexcept {
+        if (h == invalid_handle) {
+            return handle_failure::invalid_handle;
+        }
+        const std::uint32_t id = handle_pool(h);
+        if (id >= pools_.size()) {
+            return handle_failure::bad_pool;
+        }
+        return pools_[id]->probe(h);
+    }
 
     /// 按句柄路由并标记 dead；任何无效 ⇒ L3。
     void kill(handle h);

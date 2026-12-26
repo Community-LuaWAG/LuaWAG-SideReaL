@@ -56,9 +56,6 @@ enum class render_stage : std::uint8_t;
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
-
-namespace wag::time { class frame_pipeline; }
 
 namespace wag::draw {
 
@@ -196,6 +193,11 @@ inline constexpr std::size_t mesh_vertex_limit = 65535;
 // 校验，也绝不绕回图集另一处）；这里的检查是**诊断**（当场告诉作者写错了）。
 // -----------------------------------------------------------------------------
 inline constexpr double uv_overshoot_tolerance = 1.0 / 256.0;
+
+inline bool valid_uv(float value, double extent) noexcept {
+    return value >= -uv_overshoot_tolerance && value <= extent + uv_overshoot_tolerance;
+}
+
 
 // =============================================================================
 // 混合状态（渲染与着色器-2026 权威表）
@@ -493,7 +495,8 @@ public:
     /// 屏幕矩形。由变换反推进会混进两方向缩放，结果不可靠。
     void begin_frame(const space::transform& transform,
                      const space::rect& viewport,
-                     const platform::window::frame_geometry& geom);
+                     const platform::window::frame_geometry& geom,
+                     bool next_frame_due = false);
 
  // -------------------------------------------------------------------------
  // `set_clip` —— **已删除（2026-10-18）**
@@ -1074,13 +1077,24 @@ public:
     void draw_image(std::uint64_t image, std::int64_t layer, double z,
                     double x, double y, double w, double h,
                     const source_rect* src = nullptr);
+    [[nodiscard]] int draw_image_fast7_(std::uint64_t image, std::int64_t layer, double z,
+                                         double x, double y, double w, double h) noexcept;
+    [[nodiscard]] int draw_image_fast11_(std::uint64_t image, std::int64_t layer, double z,
+                                          double x, double y, double w, double h,
+                                          double u, double v, double uw, double uh) noexcept;
 
     /// 整图，共用尺寸；xy[2*i..2*i+1] 是 draw_image 的逻辑锚点，调用内快照。
     /// 原生路径支持全部 blend、Mul 顶点色、Normal 纹理 alpha、无雾。
     /// 轴对齐视口共用一次实例绘制；需要 double 映射时收集像素四边界。
     /// 其余内建样式逐张 draw_image；自定义 shader 沿用 draw_image 的错误。
     void draw_instances(std::uint64_t image, std::int64_t layer, double z,
-                        float width, float height, const float* xy, std::size_t count);
+                        float width, float height, const float* xy, std::size_t count,
+                        std::uint64_t batch_id = 0, std::uint64_t uv_epoch = 0,
+                        const float* regions = nullptr, std::size_t first = 0);
+    bool submit_instances(std::uint64_t image, std::int64_t layer, double z,
+                        float width, float height, const float* xy, std::size_t count,
+                        std::uint64_t batch_id, std::uint64_t uv_epoch,
+                        const float* regions, std::size_t first, bool fast_only);
 
  /// 四任意点的四边形：**源固定为整张图**（纯位置版，无关，见）。
  ///
@@ -1163,6 +1177,10 @@ public:
     void draw_vertices(std::uint64_t image, std::int64_t layer, double z,
                        const vertex* verts, std::size_t count);
 
+    // Validated pixel-space fan. Explicit params belong to this draw only.
+    void draw_shader_quad(std::uint32_t handle, std::int64_t layer, double z,
+                          const vertex (&quad)[4], const float* params);
+
  /// 把 n 个**字形四边形**一次提交（2026-11-16，阶段1）。
  ///
  /// @param image 图集页句柄（**0 = 白纹理**，与 draw_image 同义）
@@ -1185,6 +1203,8 @@ public:
  /// 批缓冲会把这些图元合成一次 flush，所以"多次调用"不额外付 flush 代价。
     void draw_glyphs(std::uint64_t image, std::int64_t layer, double z,
                      const double* flat, std::size_t count);
+    bool submit_glyphs(std::uint64_t image, std::int64_t layer, double z,
+                     const double* flat, std::size_t count, bool fast_only);
 
  /// 整批校验一批顶点：所有位置与 UV 分量是否有限。
  ///
@@ -1245,9 +1265,6 @@ public:
     void draw_frozen_snapshot();
 
 private:
-    friend class wag::time::frame_pipeline;
-    void end_frame_(std::optional<bool>* blend_for_present);
-    void present_frame_(std::optional<bool> blend_before_flush);
     [[nodiscard]] bool can_present_() const noexcept;
  // -------------------------------------------------------------------------
  // 四顶点提交的**唯一实现**（draw_image / draw_quad 共用）
@@ -1279,6 +1296,7 @@ private:
 
  /// 本帧的变换。由 begin_frame 写入，本帧内只读。
     space::transform transform_ = space::transform::identity();
+    bool transform_diagonal_ = true;
 
  /// 本帧的 Windows UI 显示比例。由 begin_frame 写入，仅作诊断。
  ///
@@ -1292,9 +1310,7 @@ private:
  /// 纹理 alpha / 雾这三维**进着色器**，且**启动时全部预编译**
  /// （理由："第一次切到某效果时掉帧"是 STG 里最难查的一类抖动）。
  /// ⇒ 用变体，不用运行期分支。
- /// 【当前规模】只开了"纹理 alpha"这一维 ⇒ **2 个**（16 个是全部实现后的总数：
- /// 4 顶点色模式 × 2 纹理 alpha × 2 雾启用）。
- /// 【下标】= `tex_alpha` 的枚举值。
+ /// 无雾变体通过顶点的 v_dist 选择普通纹理或数组纹理。
     gl_api::uint_t programs_[pipeline_variant_count] = {};
 
  /// 默认白纹理（1×1，不透明）。
@@ -1304,35 +1320,46 @@ private:
  /// 在没有绑定任何图片时也能出正确的纯色。它是"纹理上传"这条路的
  /// 最小实例（glTexImage2D 路径打通的最小验收）。
     gl_api::uint_t white_texture_ = 0;
+    gl_api::uint_t white_array_texture_ = 0;
 
  /// 顶点数组对象 / 顶点缓冲 / 索引缓冲（各一个；批形态乙下全体绘制共用）。
     gl_api::uint_t vao_ = 0;
     gl_api::uint_t vbo_ = 0;
     gl_api::uint_t ibo_ = 0;
+    gl_api::uint_t quad_ibo_ = 0;
 
     struct instance_batch {
         std::size_t stream_begin; // float 偏移；两种记录共用同一段缓冲
         gl_api::int_t count;
         bool pixel_bounds;
+        gl_api::uint_t region_buffer;
         std::array<float, 4> rect; // xy 记录的左上、右下相对锚点的逻辑偏移
         float uv_end[2];      // 和像素 UV × 纹理尺寸倒数保持相同的舍入
         std::array<float, 9> world_to_pixel;
     };
     struct instance_pipeline {
         gl_api::uint_t program = 0;
-        gl_api::int_t uv_end = -1;
+        gl_api::int_t uv_end = -1, rect = -1, world = -1;
         gl_api::int_t ndc = -1;
         gl_api::int_t mask = -1;
     };
     std::vector<instance_batch> instance_batches_;
     std::vector<float> instance_stream_;
-    instance_pipeline xy_pipeline_, bounds_pipeline_;
-    gl_api::uint_t instance_vao_ = 0;
+    struct region_buffer {
+        std::uint64_t batch_id, epoch, image;
+        double width, height;
+        std::size_t first, count;
+        gl_api::uint_t vbo;
+        bool used;
+    };
+    std::vector<region_buffer> region_buffers_;
+    struct instance_layout {
+        instance_pipeline xy, bounds;
+        gl_api::uint_t vao = 0;
+    } uniform_layout_, region_layout_;
     gl_api::uint_t unit_quad_vbo_ = 0;
     gl_api::uint_t instance_xy_vbo_ = 0;
     gl_api::sizeiptr_t instance_buffer_bytes_ = 0;
-    gl_api::int_t instance_u_rect_ = -1;
-    gl_api::int_t instance_u_world_ = -1;
     void init_instance_resources_();
     void upload_instance_positions_();
     void emit_instance_geometry_(const instance_batch& batch, gl_api::uint_t texture,
@@ -1364,6 +1391,9 @@ private:
     std::uint16_t batch_indices_[batch_buffer_capacity * 3];
     std::size_t batch_vertex_count_ = 0;
     std::size_t batch_index_count_ = 0;
+    std::size_t batch_contiguous_begin_ = 0;
+    bool batch_contiguous_ = true;
+    bool batch_quads_only_ = true;
 
  /// 渲染侧统计（“不设上限 ≠ 不提供证据”）。
  /// 自上次 take 起的累计；只做整数累加，统计本身不许成为开销。
@@ -1429,6 +1459,7 @@ private:
         int w = 0;
         int h = 0;
         bool hdr = false;
+        gl_api::int_t applied_filter = 0;
     };
 
 
@@ -1455,6 +1486,14 @@ private:
 
  /// 本帧的光（一次性；帧末渲染后清空）
     std::vector<light::light> lights_;
+    std::vector<light::light> selected_lights_;
+    std::vector<float> light_vertices_;
+    std::vector<float> band_triangles_;
+    struct occluder_instance {
+        float x, y, w, h, rot, trans;
+        std::uint8_t depth;
+    };
+    std::vector<occluder_instance> occluder_instances_;
 
 /// 本帧提交过的逐灯快照；不与 lights_ 一起被 commit 消费。
     std::vector<light::light> frame_lights_;
@@ -1490,15 +1529,7 @@ private:
         std::int64_t to = 0;
         bool committed = false;
     };
-    std::map<std::string, band_def> bands_;
-
- /// 绑定/解绑要保存与恢复的 GL 状态（viewport / scissor / 之前的 FBO）
-    gl_api::int_t saved_viewport_[4] = {0, 0, 0, 0};
-    gl_api::int_t saved_scissor_[4] = {0, 0, 0, 0};
-    bool saved_scissor_enabled_ = false;
-    gl_api::int_t saved_read_fbo_ = 0;
-    gl_api::int_t saved_draw_fbo_ = 0;
-    bool target_bound_ = false;
+    std::vector<band_def> bands_;
 
  /// 本帧的帧缓冲像素尺寸（begin_frame 写入；快照的尺寸来源）。
  ///
@@ -1526,7 +1557,6 @@ private:
     gl_api::uint_t present_prog_ = 0;
     gl_api::uint_t present_vao_ = 0;
     gl_api::uint_t present_vbo_ = 0;
-    gl_api::int_t present_u_tex_ = -1;
     bool present_ready_ = false;
 
  // -------------------------------------------------------------------------
@@ -1551,13 +1581,36 @@ private:
  /// 【为什么是 2048】handle = gen << 21；gen == 2048 ⇒ handle >= 2^32。
  /// 容器结构体的 img 是 u32；draw_image / draw_vertices 走 u64，不受影响。
     static constexpr std::uint32_t image_gen_container_limit = 2048;
+    static constexpr std::uint32_t image_array_page_layers = 16;
 
 
+    struct image_array_page {
+        gl_api::uint_t texture = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::vector<std::uint32_t> free_layers;
+        std::uint32_t layer_capacity = 0;
+        bool retired = false;
+    };
+    struct pending_image_array_layer {
+        gl_api::uint_t texture = 0;
+        std::uint32_t layer = 0;
+    };
     struct image_slot {
         std::uint32_t tex = 0;        ///< 颜色纹理（图片的真身）
+        std::uint32_t array_tex = 0;  ///< 合批副本；0 = 未进入纹理数组
+        int array_layer = -1;
+        bool array_eligible = false;
         std::uint32_t gen = 0;        ///< 代数；0 = 空槽
         std::uint32_t width = 0;      ///< 像素宽
         std::uint32_t height = 0;     ///< 像素高
+        float fw = 0.0f, fh = 0.0f;
+        float inv_w = 0.0f, inv_h = 0.0f;
+        float u1 = 0.0f, v1 = 0.0f;
+        float array_inv_w = 0.0f, array_inv_h = 0.0f;
+        float array_u1 = 0.0f, array_v1 = 0.0f;
+        void set_extent(std::uint32_t w, std::uint32_t h) noexcept;
+        void set_array_extent(std::uint32_t page_w, std::uint32_t page_h) noexcept;
  /// **帧表**（：图像组 = 带帧表的图片）。
  ///
  /// 【空 ⇒ 普通图片】此时"帧数 n = 1"，`frame` 只能是 0。
@@ -1574,7 +1627,24 @@ private:
         float ay = 0.0f;
         std::string name;             ///< 反查用（报错可解释"图片 X 的纹理没了"）
     };
+    struct hot_image {
+        std::uint64_t handle = 0;
+        double width, height, ax, ay;
+        float inv_w, inv_h, u1, v1, distance;
+        gl_api::uint_t texture, tex2d;
+        bool array;
+        std::uint32_t epoch = 0;
+    };
+    std::array<hot_image, 64> hot_images_{};
+    std::uint32_t hot_epoch_ = 0;
+    void invalidate_hot_images_() noexcept {
+        if (++hot_epoch_ == 0) {
+            for (auto& entry : hot_images_) entry.handle = 0;
+        }
+    }
+    const hot_image* resolve_hot_image_(std::uint64_t image) noexcept;
     std::vector<image_slot> images_;
+    std::vector<image_array_page> image_array_pages_;
     std::vector<std::uint32_t> image_free_;       ///< 空闲槽位栈
     std::unordered_map<std::string, std::uint32_t> image_by_name_;  ///< 名字 → 槽位
     bool image_watermark_hit_ = false; ///< 已报过 80%；回落到水位下再清
@@ -1600,6 +1670,7 @@ private:
  /// 在销毁窗口前销毁上下文），而本 vector 随对象一起析构。
  /// ⇒ 所以析构里**不调 glDeleteTextures**（那时上下文可能已经没了）。
     std::vector<gl_api::uint_t> pending_destroy_tex_;
+    std::vector<pending_image_array_layer> pending_destroy_array_layers_;
  /// 三个顶点属性在程序里的位置（链接后查询得到，见 renderer.cpp 的说明）。
     gl_api::int_t attrib_pos_ = -1;
     gl_api::int_t attrib_uv_ = -1;
@@ -1625,6 +1696,7 @@ private:
  /// "除后再插值" 与 "插值后再除" 结果相同，而顶点数远少于像素数。
  /// 【纹理数组之后仍成立】数组各层共享 W/H ⇒ 它仍是 `vec2`，layer 只进第三分量。
     gl_api::int_t uniform_tex_inv_size_[pipeline_variant_count] = {};
+    bool pending_array_texture_ = false;
 
  /// 雾的四个 uniform（**每变体一个**；只有启用雾的变体里才存在）。
  /// 【为什么是数组】每个程序有自己的一套 location（与上面两个同理）。
@@ -1726,9 +1798,9 @@ private:
     [[nodiscard]] double light_fill_ratio_() const noexcept;
  /// 渲染目标：销毁（幂等）
     void destroy_render_target_(render_target& t);
- /// 渲染目标：绑定为当前绘制目标（保存并改写 viewport/scissor）
+ /// 渲染目标：绑定内部光照目标（只允许从场景进入）
     void bind_render_target_(render_target& t);
- /// 渲染目标：解绑，恢复之前保存的 viewport/scissor/FBO
+ /// 渲染目标：解绑，返回场景的 viewport/scissor/FBO
     void unbind_render_target_();
  /// 临时自检（WAG_RT_SELFTEST=1），验收后删除
     void debug_rt_selftest_();
@@ -1783,7 +1855,8 @@ private:
     void collect_primitive_(const vertex* gpu, std::size_t count,
                             std::int64_t layer, double z,
                             gl_api::uint_t tex, double inv_w, double inv_h,
-                            gl_api::uint_t shader_program);
+                            gl_api::uint_t shader_program,
+                            bool array_texture = false);
 
  /// 把一次收集（三角形列表语义）追进帧绘制列表。拓扑 = 三角形列表。
     void collect_triangles_(const vertex* gpu, std::size_t count,
@@ -1795,7 +1868,7 @@ private:
  ///
  /// 【失效 ⇒ L3】这里不返回 nullptr 让调用方猜：当前状态非 0 但句柄
  /// 已失效（被卸载/覆盖）⇒ 直接 fail_boundary。
-    [[nodiscard]] gl_api::uint_t resolve_draw_shader_();
+    [[nodiscard]] gl_api::uint_t resolve_draw_shader_(std::uint32_t handle);
 
  /// 拒绝"逻辑坐标绘制 + 自定义着色器"的组合（L3）。
  ///
@@ -1810,6 +1883,13 @@ private:
  /// 而不是静默不画（使用失效资源句柄必须报错）。
     [[nodiscard]] bool image_texture_(std::uint64_t handle, gl_api::uint_t& tex,
                                       double& pixel_w, double& pixel_h) const;
+    [[nodiscard]] bool upload_image_array_layer_(
+        std::uint32_t width, std::uint32_t height, int row_pixels,
+        const void* pixels, gl_api::uint_t& texture, int& layer);
+    [[nodiscard]] bool create_image_array_texture_(
+        std::uint32_t width, std::uint32_t height, std::uint32_t layers,
+        gl_api::uint_t& texture);
+    [[nodiscard]] bool grow_image_array_page_(std::size_t page_index);
 
  /// 给错误信息用的图片描述：`handle=... 图名=...`（的诊断要求带图名）。
  /// 句柄已失效 / 名字已摘除时，图名部分会明确说"不可用"。
@@ -1822,8 +1902,7 @@ private:
  /// 【排序键（从高到低）】
  /// 同段按 stage、layer、z 升序，完全相同时按调用顺序。
  /// 同键容器保留本次 emit 的池/槽遍历顺序，实例保留本次提交区间的位置顺序。
-    void sort_and_emit_draws_(const band_def* mask_band = nullptr,
-                              std::optional<bool>* blend_for_present = nullptr);
+    void sort_and_emit_draws_(const band_def* mask_band = nullptr);
 
  /// **flush**：把批缓冲里攒的图元一次性提交（设状态 → 上传 VBO/IBO → draw）。
  ///
@@ -1831,7 +1910,7 @@ private:
  /// 也是 flush 三触发（装不下 / 状态变化 / 帧末）的共同落点。
  /// 【前置条件】缓冲内容全部校验合格（入批前已保证 ⇒ 无失败路径）。
  /// 【空缓冲】直接返回（不计 flush 次数 —— 没有发生提交）。
-    void flush_batch_(gl_api::int_t first_vertex = -1);
+    void flush_batch_();
 
  // -------------------------------------------------------------------------
  // 批重的持有方式 —— 【2026 定案：形态乙（成员批缓冲）】
@@ -1924,7 +2003,7 @@ private:
  /// 存的是**已解析的 GL program**（0 = 内建变体），不是句柄。
     gl_api::uint_t pending_shader_ = 0;
     bool pending_params_set_ = false;
-    float pending_params_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> pending_params_{};
 
  /// 逻辑时间（秒）：`(frame_count - time_frame_offset) * dtg`。
  /// 【为什么是"帧号 × 步长"而不是累加】累加会漂移，而帧号是整数量。
@@ -1945,53 +2024,81 @@ private:
  // 【不展开扇形】保住"8192 顶点 = 2048 个四边形"的档位算术
  // （展开会把四边形撑成 6 顶点，档位缩水到 1365）。
  // -------------------------------------------------------------------------
-    enum class geometry_kind : std::uint8_t { fan, triangles, instances };
+    enum class geometry_kind : std::uint8_t { fan, triangles, instances, quads };
 
     struct draw_item {
-        std::uint8_t stage = 0;         ///< 渲染阶段（0=scene 1=ext；值域 = wag::render_stage）
-        geometry_kind topology = geometry_kind::fan;
-        std::int64_t layer = 0;         ///< 绘制顺序层
-        double z = 0.0;                 ///< 层内顺序键（精确相等才可合并/同键）
- /// 本次绘制用的纹理（0 = 未定，发射时按白纹理）。
- /// 【为什么在 item 上】UV 归一化要除以纹理尺寸，而**纹理变了就必须 flush**
- /// （flush 触发②）。⇒ 它是批状态的一员，必须逐项记录。
-        gl_api::uint_t tex = 0;
- /// 纹理尺寸的倒数（`1/w`, `1/h`）—— 发射时作为 `u_tex_inv_size` 上传。
-        gl_api::float_t inv_size[2] = {1.0f, 1.0f};
+        struct quad_range {
+            std::uint32_t count;
+            std::uint32_t z_begin;
+        };
+
+        std::int64_t layer = 0;
+        double z = 0.0;
         std::size_t vertex_begin = 0;   ///< 顶点池起点；实例项存 instance_batches_ 下标
-        std::uint32_t vertex_count = 0; ///< 原始顶点数（fan 未展开）
-        std::uint32_t index_count = 0;  ///< 发射时的索引数
- /// 本次绘制**生效的**混合状态（2026-10-18）。
- /// 【为什么在 item 上】它是**批状态**的一员：变了就必须 flush（触发②），
- /// 不同 blend 的相邻项切批，保持同键项的收集顺序。
- /// 【它从哪来】`draw_state_override` 已显式设置 ⇒ 用那个；
- /// 否则用该维默认（当前默认 = `Normal`；容器落地后默认变成容器字段）。
- /// ⇒ 这个"入批时计算生效值"就是 那条统一规则的第一处实现。
-        blend_state blend = blend_state::normal;
- /// 本次绘制生效的**纹理 alpha 类型**（2026-10-18）。
- /// 【为什么不进排序键】：它不是"前序内容的函数" ⇒ 顺序无关
- /// ⇒ 只影响 flush 点（换它就要换程序），**不重排**。
-        tex_alpha alpha = tex_alpha::normal;
- /// 本次绘制生效的**顶点色模式**（2026-10-18）。
- /// 【为什么不进排序键】：不是"前序内容的函数" ⇒ 顺序无关
- /// ⇒ 只影响 flush 点（换它就要换程序），**不重排**。
-        vertex_color_mode vcolor = vertex_color_mode::mul;
- /// 本次绘制**已解析**的自定义着色器 program（0 = 用内建变体）。
- /// 【为什么存 program 而不是句柄】卸载会让句柄立刻失效，但本帧已收集的
- /// 绘制项必须仍能画完 ⇒ 句柄在收集时解析、program 活到帧末才删。
+        union {
+            gl_api::float_t inv_size[2] = {1.0f, 1.0f}; ///< 自定义着色器的 UV 倒数
+            quad_range quads;
+        };
+        gl_api::uint_t tex = 0; ///< 0 = 白纹理
         gl_api::uint_t shader_program = 0;
- /// `u_params` 是否被显式设置过，以及它的 4 个值。
-        bool params_set = false;
-        float params[4] = {0.0f, 0.0f, 0.0f, 0.0f};
- /// 本次绘制生效的**雾参数整组**（2026-10-18）。
- /// 【为什么整组放在 item 上，而不只放"启用位"】
- /// 雾的参数也是**批状态**：同一批里 near/far/颜色必须一致，
- /// 否则后设的 uniform 会把先收集的图元也改掉 ⇒ 必须能逐项比较、变化就 flush。
- /// （代价是每个 item 多 ~32 字节；容器落地后同批共享同一份，实际浪费很小。）
-        fog_state fog;
+        std::uint16_t fog_index = 0;
+        std::uint16_t params_index = 0;
+        std::uint8_t stage = 0;
+        std::uint8_t vertex_count = 0; ///< 原始顶点数（fan 未展开）
+        geometry_kind topology : 2 = geometry_kind::fan;
+        bool array_texture : 1 = false;
+        blend_state blend : 3 = blend_state::normal;
+        tex_alpha alpha : 1 = tex_alpha::normal;
+        vertex_color_mode vcolor : 2 = vertex_color_mode::mul;
+
+        [[nodiscard]] std::size_t total_vertices() const noexcept {
+            return topology == geometry_kind::quads ? 4u * quads.count : vertex_count;
+        }
+        [[nodiscard]] std::size_t index_count() const noexcept {
+            if (topology == geometry_kind::quads) return 6u * quads.count;
+            return topology == geometry_kind::fan ? 3u * (vertex_count - 2u) : vertex_count;
+        }
     };
+    static_assert(sizeof(draw_item) <= 48);
+    static_assert(shape_vertex_limit <= 255);
+    [[nodiscard]] static bool draw_item_less(const draw_item& a, const draw_item& b) noexcept {
+        if (a.stage != b.stage) return a.stage < b.stage;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.z < b.z;
+    }
+    void append_draw_item_(const draw_item& item) {
+        if (draw_items_sorted_ && !draw_items_.empty() && draw_item_less(item, draw_items_.back())) {
+            expand_coalesced_quads_();
+            draw_items_sorted_ = false;
+        }
+        draw_items_.push_back(item);
+    }
+    int draw_image_fast_impl_(std::uint64_t image, std::int64_t layer, double z,
+                              double x, double y, double w, double h,
+                              const source_rect* src) noexcept;
+    bool can_extend_quad_run_(std::int64_t layer, double z, gl_api::uint_t tex, bool array,
+                              blend_state blend, tex_alpha alpha, vertex_color_mode vcolor) const noexcept;
+    vertex* append_fast_quad_slow_(const hot_image& image, std::int64_t layer, double z,
+                                   blend_state blend,
+                                   tex_alpha alpha, vertex_color_mode vcolor) noexcept;
+    vertex* append_fast_quad_(std::int64_t layer, double z,
+                           gl_api::uint_t tex, bool array, blend_state blend,
+                           tex_alpha alpha, vertex_color_mode vcolor);
+    void expand_coalesced_quads_();
+    void collect_vertices_(const vertex* gpu, std::size_t count, draw_item& item,
+                           double inv_w, double inv_h, const float* params = nullptr);
+    [[nodiscard]] const fog_state& item_fog_(const draw_item& item) const;
+    [[nodiscard]] const std::array<float, 4>& item_params_(const draw_item& item) const;
+
     std::vector<vertex> frame_vertices_;   ///< 帧顶点池（每帧清空，容量跨帧复用）
     std::vector<draw_item> draw_items_;    ///< 帧绘制列表（每帧清空）
+    std::vector<double> fast_quad_zs_;
+    bool draw_items_sorted_ = true;
+    std::vector<fog_state> frame_fogs_{fog_state{}};
+    std::vector<std::array<float, 4>> frame_params_{std::array<float, 4>{}};
+    // 帧内不同状态超过短索引容量时，按原始顶点起点保存。
+    std::unordered_map<std::size_t, fog_state> frame_fog_overflow_;
+    std::unordered_map<std::size_t, std::array<float, 4>> frame_params_overflow_;
     struct queued_image_reads {
         std::size_t indexed_items = 0;
         bool whole_page = false;

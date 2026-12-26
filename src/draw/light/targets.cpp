@@ -39,6 +39,7 @@ void renderer::destroy_render_target_(render_target& t) {
     t.w = 0;
     t.h = 0;
     t.hdr = false;
+    t.applied_filter = 0;
 }
 
 void renderer::ensure_render_target_(render_target& t, int w, int h, bool hdr) {
@@ -70,13 +71,11 @@ void renderer::ensure_render_target_(render_target& t, int w, int h, bool hdr) {
     if (t.fbo == 0) {
         fail_internal("渲染目标：glGenFramebuffers 返回 0");
     }
-    GLint previous_draw_fbo = 0;
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_fbo);
     gl_api::bind_framebuffer(gl_api::draw_framebuffer, t.fbo);
     gl_api::framebuffer_texture_2d(gl_api::draw_framebuffer, gl_api::color_attachment0,
                                    GL_TEXTURE_2D, t.tex, 0);
     const auto status = gl_api::check_framebuffer_status(gl_api::draw_framebuffer);
-    gl_api::bind_framebuffer(gl_api::draw_framebuffer, previous_draw_fbo);
+    gl_api::bind_framebuffer(gl_api::draw_framebuffer, scene_target_.fbo);
     if (status != gl_api::framebuffer_complete) {
         fail_internal("渲染目标 FBO 不完整（尺寸或格式不被支持）");
     }
@@ -93,33 +92,18 @@ void renderer::bind_render_target_(render_target& t) {
     if (t.fbo == 0) {
         fail_internal("绑定渲染目标前未创建");
     }
-    glGetIntegerv(GL_VIEWPORT, reinterpret_cast<GLint*>(saved_viewport_));
-    glGetIntegerv(GL_SCISSOR_BOX, reinterpret_cast<GLint*>(saved_scissor_));
-    saved_scissor_enabled_ = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &saved_read_fbo_);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &saved_draw_fbo_);
-
+    // sort_and_emit_draws_ re-establishes the scene after external hooks.
+    // Internal targets never nest and leave the scissor rectangle untouched.
     gl_api::bind_framebuffer(gl_api::framebuffer, t.fbo);
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, t.w, t.h);
-    target_bound_ = true;
 }
 
 void renderer::unbind_render_target_() {
-    if (!target_bound_) {
-        return;
-    }
-    gl_api::bind_framebuffer(gl_api::read_framebuffer, saved_read_fbo_);
-    gl_api::bind_framebuffer(gl_api::draw_framebuffer, saved_draw_fbo_);
-    glViewport(saved_viewport_[0], saved_viewport_[1], saved_viewport_[2],
-               saved_viewport_[3]);
-    glScissor(saved_scissor_[0], saved_scissor_[1], saved_scissor_[2], saved_scissor_[3]);
-    if (saved_scissor_enabled_) {
-        glEnable(GL_SCISSOR_TEST);
-    } else {
-        glDisable(GL_SCISSOR_TEST);
-    }
-    target_bound_ = false;
+    gl_api::bind_framebuffer(gl_api::framebuffer, scene_target_.fbo);
+    glViewport(static_cast<int>(frame_box_[0]), static_cast<int>(frame_box_[1]),
+               static_cast<int>(frame_box_[2]), static_cast<int>(frame_box_[3]));
+    glEnable(GL_SCISSOR_TEST);
 }
 
 void renderer::debug_rt_selftest_() {
@@ -128,10 +112,10 @@ void renderer::debug_rt_selftest_() {
         return;
     }
     const char* env = std::getenv("WAG_RT_SELFTEST");
+    done = true;
     if (env == nullptr || env[0] == '\0' || env[0] == '0') {
         return;
     }
-    done = true;
 
     render_target rt8;
     ensure_render_target_(rt8, 64, 64, false);

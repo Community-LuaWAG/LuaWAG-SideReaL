@@ -170,7 +170,6 @@ void renderer::render_light_pass_() {
     }
 
     bind_render_target_(light_map_);
-    glDisable(GL_BLEND);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
@@ -229,7 +228,8 @@ void renderer::render_light_pass_() {
         g_light.inst_ready = true;
     }
 
-    std::vector<float> data;
+    auto& data = light_vertices_;
+    data.clear();
     data.reserve(lights_.size() * 14);
     for (const light::light& l : lights_) {
         const float r = (l.radius > 0.0f) ? l.radius
@@ -305,7 +305,6 @@ void renderer::render_light_pass_() {
     glBlendFunc(GL_ONE, GL_ONE);
     gl_api::draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4,
                                   static_cast<gl_api::int_t>(lights_.size()));
-    glDisable(GL_BLEND);
     gl_api::bind_vertex_array(0);
     unbind_render_target_();
 
@@ -356,8 +355,6 @@ void main() {
     glViewport(0, 0, static_cast<int>(frame_pixel_[0]),
                static_cast<int>(frame_pixel_[1]));
     glDisable(GL_SCISSOR_TEST);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ONE);
     gl_api::blend_equation_separate(gl_api::func_add, gl_api::func_add);
     gl_api::use_program(g_light.comp_prog);
     gl_api::bind_vertex_array(g_light.comp_vao);
@@ -390,10 +387,10 @@ void renderer::debug_light_selftest_() {
         return;
     }
     const char* env = std::getenv("WAG_LIGHT_SELFTEST");
+    done = true;
     if (env == nullptr || env[0] == '\0' || env[0] == '0') {
         return;
     }
-    done = true;
 
     std::string err;
     if (!light_load_shader("Luminosa/Project/shaders", err)) {
@@ -446,10 +443,10 @@ void renderer::debug_instance_selftest_() {
         return;
     }
     const char* env = std::getenv("WAG_INSTANCE_SELFTEST");
+    done = true;
     if (env == nullptr || env[0] == '\0' || env[0] == '0') {
         return;
     }
-    done = true;
 
     render_target rt;
     ensure_render_target_(rt, 64, 64, false);

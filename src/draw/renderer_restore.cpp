@@ -133,8 +133,7 @@ std::uint64_t renderer::create_image_from_rgba(const char* name, int w, int h,
     s.ax = 0.0f;
     s.ay = 0.0f;
     s.tex = tex;
-    s.width = static_cast<std::uint32_t>(w);
-    s.height = static_cast<std::uint32_t>(h);
+    s.set_extent(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h));
     s.name = name;
     if (s.gen == 0) {
         s.gen = 1;
@@ -203,7 +202,15 @@ bool renderer::update_image_region(std::uint64_t handle, int x, int y, int w,
     }
     while (gl_api::get_error() != gl_api::no_error) {
     }
+    invalidate_hot_images_();
     const bool copy_needed = queued_image_overlaps_(handle, x, y, w, h);
+    const auto slot = static_cast<std::uint32_t>(handle & 0x1FFFFFu);
+    const image_slot& image = images_[slot];
+    const bool retire_array_layer = image.array_tex != 0 && image.array_layer >= 0;
+    if (retire_array_layer) {
+        pending_destroy_array_layers_.reserve(
+            pending_destroy_array_layers_.size() + 1);
+    }
     gl_api::uint_t target = tex;
     if (copy_needed) {
         // 先取得退役队列的位置，避免分配失败时已经创建或发布了新纹理。
@@ -226,13 +233,18 @@ bool renderer::update_image_region(std::uint64_t handle, int x, int y, int w,
         return false;
     }
     if (copy_needed) {
-        const auto slot = static_cast<std::uint32_t>(handle & 0x1FFFFFu);
         images_[slot].tex = target;
         // 之前收集的每一项都引用旧版本；新版本只从队尾继续检查。
         auto& reads = queued_image_reads_.at(handle);
         reads.indexed_items = draw_items_.size();
         reads.whole_page = false;
         reads.texels.clear();
+    }
+    if (retire_array_layer) {
+        pending_destroy_array_layers_.push_back(
+            {image.array_tex, static_cast<std::uint32_t>(image.array_layer)});
+        images_[slot].array_tex = 0;
+        images_[slot].array_layer = -1;
     }
     return true;
 }
@@ -354,6 +366,7 @@ bool renderer::image_frame_rect(std::uint64_t handle, std::uint32_t frame,
 }
 
 void renderer::set_image_anchor(std::uint64_t handle, double ax, double ay) {
+    invalidate_hot_images_();
     gl_api::uint_t tex = 0;
     double tex_w = 0.0;
     double tex_h = 0.0;
@@ -450,11 +463,17 @@ void renderer::draw_quad(std::uint64_t image, std::int64_t layer, double z,
 
 void renderer::draw_glyphs(std::uint64_t image, std::int64_t layer, double z,
                            const double* flat, std::size_t count) {
+    submit_glyphs(image, layer, z, flat, count, false);
+}
+
+bool renderer::submit_glyphs(std::uint64_t image, std::int64_t layer, double z,
+                           const double* flat, std::size_t count, bool fast_only) {
     constexpr std::size_t kPerGlyph = 9;
     if (count == 0) {
-        return;
+        return true;
     }
     if (flat == nullptr || count % kPerGlyph != 0) {
+        if (fast_only) return false;
         error_value e;
         e.cls = error_class::boundary_validation;
         e.where = "draw_glyphs 的数组";
@@ -462,33 +481,54 @@ void renderer::draw_glyphs(std::uint64_t image, std::int64_t layer, double z,
         e.want = "每图元 9 个数（x,y,w,h,u,v,uw,uh,color）";
         fail_boundary(e);
     }
-    const std::size_t glyphs = count / kPerGlyph;
-    for (std::size_t k = 0; k < glyphs; ++k) {
-        const double* g = flat + k * kPerGlyph;
-        const double x = g[0];
-        const double y = g[1];
-        const double w = g[2];
-        const double h = g[3];
-        const double u = g[4];
-        const double v = g[5];
-        const double uw = g[6];
-        const double vh = g[7];
+    const bool shader = state_.shader_set && state_.shader != 0;
+    const auto* live = resolve_hot_image_(image);
+    const double tw = live ? live->width : 1, th = live ? live->height : 1;
+    const auto draw_slow = [&](const double* g) {
         const auto color = static_cast<std::uint32_t>(g[8]);
-        vertex q[4];
-        q[0] = vertex{static_cast<float>(x), static_cast<float>(y), 0.0f,
-                      static_cast<float>(u), static_cast<float>(v), color};
-        q[1] = vertex{static_cast<float>(x + w), static_cast<float>(y), 0.0f,
-                      static_cast<float>(u + uw), static_cast<float>(v), color};
-        q[2] = vertex{static_cast<float>(x + w),
-                      static_cast<float>(y - h), 0.0f,
-                      static_cast<float>(u + uw),
-                      static_cast<float>(v + vh), color};
-        q[3] = vertex{static_cast<float>(x),
-                      static_cast<float>(y - h), 0.0f,
-                      static_cast<float>(u),
-                      static_cast<float>(v + vh), color};
-        draw_vertices(image, layer, z, q, 4);
+        const float x0 = g[0], y0 = g[1], x1 = g[0]+g[2], y1 = g[1]-g[3];
+        const float u0 = g[4], v0 = g[5], u1 = g[4]+g[6], v1 = g[5]+g[7];
+        const vertex quad[4] = {{x0,y0,0,u0,v0,color}, {x1,y0,0,u1,v0,color},
+                                {x1,y1,0,u1,v1,color}, {x0,y1,0,u0,v1,color}};
+        draw_vertices(image, layer, z, quad, 4);
+    };
+    for (std::size_t i = 0; i < count; i += kPerGlyph) {
+        const double* g = flat + i;
+        const float u = g[4], v = g[5], u1 = g[4]+g[6], v1 = g[5]+g[7];
+        const bool uv_ok = shader ? std::isfinite(u) && std::isfinite(v) && std::isfinite(u1) && std::isfinite(v1)
+                                  : valid_uv(u, tw) && valid_uv(v, th) && valid_uv(u1, tw) && valid_uv(v1, th);
+        if (!uv_ok || !std::isfinite(static_cast<float>(g[0])) || !std::isfinite(static_cast<float>(g[1])) ||
+            !std::isfinite(static_cast<float>(g[0]+g[2])) || !std::isfinite(static_cast<float>(g[1]-g[3]))) {
+            if (fast_only) return false;
+            draw_slow(g); // Raise the original vertex diagnostic before collecting any glyph.
+            return true;
+        }
     }
+    if (!live || shader || (state_.fog_set && state_.fog.enabled) || !transform_diagonal_ || !std::isfinite(z)) {
+        if (fast_only) return false;
+        for (std::size_t i = 0; i < count; i += kPerGlyph) draw_slow(flat + i);
+        return true;
+    }
+    const auto& t = transform_;
+    const auto blend = state_.blend_set ? state_.blend : blend_state::normal;
+    const auto alpha = state_.tex_alpha_set ? state_.alpha : tex_alpha::normal;
+    const auto vcolor = state_.vcolor_set ? state_.vcolor : vertex_color_mode::mul;
+    for (std::size_t i = 0; i < count; i += kPerGlyph) {
+        const double* g = flat + i;
+        const auto color = static_cast<std::uint32_t>(g[8]);
+        const float x0 = t.m00 * static_cast<float>(g[0]) + t.m02;
+        const float x1 = t.m00 * static_cast<float>(g[0]+g[2]) + t.m02;
+        const float y0 = t.m11 * static_cast<float>(g[1]) + t.m12;
+        const float y1 = t.m11 * static_cast<float>(g[1]-g[3]) + t.m12;
+        const auto u = [&](double px) { return std::clamp(static_cast<float>(px), 0.f, static_cast<float>(tw)) * live->inv_w; };
+        const auto v = [&](double px) { return std::clamp(static_cast<float>(px), 0.f, static_cast<float>(th)) * live->inv_h; };
+        const float u0 = u(g[4]), v0 = v(g[5]), u1 = u(g[4]+g[6]), v1 = v(g[5]+g[7]);
+        vertex* out = append_fast_quad_(layer, z, live->texture, live->array, blend, alpha, vcolor);
+        out[0] = {x0,y0,live->distance,u0,v0,color}; out[1] = {x1,y0,live->distance,u1,v0,color};
+        out[2] = {x1,y1,live->distance,u1,v1,color}; out[3] = {x0,y1,live->distance,u0,v1,color};
+        ++stat_primitives_;
+    }
+    return true;
 }
 
 } // namespace wag::draw

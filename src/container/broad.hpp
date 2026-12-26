@@ -23,17 +23,45 @@
 
 #include "container/hit.hpp"
 
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <utility>
 #include <vector>
 
 namespace wag::container {
 
+struct cell_span {
+    std::int32_t x0, y0, x1, y1;
+    [[nodiscard]] std::int64_t width() const noexcept { return std::int64_t{x1} - x0 + 1; }
+    [[nodiscard]] std::int64_t height() const noexcept { return std::int64_t{y1} - y0 + 1; }
+
+    template<class Visit>
+    void each(Visit visit) const {
+        for (std::int64_t y = y0; y <= y1; ++y) {
+            for (std::int64_t x = x0; x <= x1; ++x) {
+                visit(static_cast<std::int32_t>(x), static_cast<std::int32_t>(y),
+                      static_cast<std::uint8_t>((x == x0) + 2 * (y == y0)));
+            }
+        }
+    }
+};
+
+using cell_starts = std::array<std::uint32_t, 4>;
+
+// 交集首格要么有一方同时在两轴起始，要么两方分别在 x、y 起始。
+inline std::uint64_t cell_unique_pairs(const cell_starts& s) noexcept {
+    const auto n = std::uint64_t{s[0]} + s[1] + s[2] + s[3];
+    const std::uint64_t both = s[3];
+    return both * (2 * n - both - 1) / 2 + std::uint64_t{s[1]} * s[2];
+}
+
 class uniform_grid {
 public:
     explicit uniform_grid(float cell_size);
 
     void clear() noexcept;
+    [[nodiscard]] cell_span quantize(const hit_aabb& box) const;
 
     /// 把一个 AABB 塞进它覆盖的所有格子。
     /// @param id 调用方给的编号（通常是 items_ 下标）
@@ -51,6 +79,10 @@ public:
     [[nodiscard]] float cell_size() const noexcept { return cell_; }
 
 private:
+    // 格子尺寸过小时，限制单个 AABB 的覆盖范围，避免 items_ 爆炸。
+    static constexpr std::int64_t max_cells_per_item = 4096;
+    [[noreturn]] static void fail_cell_limit(std::int64_t nx, std::int64_t ny, float cell);
+
     struct item {
         std::int32_t cx;
         std::int32_t cy;
@@ -70,5 +102,30 @@ private:
     // 大候选集排序的临时缓冲，容量随网格复用，不参与候选计数。
     std::vector<std::pair<std::uint32_t, std::uint32_t>> pair_scratch_;
 };
+
+inline cell_span uniform_grid::quantize(const hit_aabb& box) const {
+    // Fold distant coordinates into edge cells. Narrow phase uses the original pose.
+    const auto coord = [this](float bound) {
+        const float scaled = bound / cell_;
+        if (scaled >= 0x1p31f) return INT32_MAX;
+        if (scaled <= -0x1p31f) return INT32_MIN;
+        return static_cast<std::int32_t>(std::floor(scaled));
+    };
+    if (!(box.min_x <= box.max_x && box.min_y <= box.max_y)) return {0, 0, -1, -1};
+    const cell_span span{coord(box.min_x), coord(box.min_y), coord(box.max_x), coord(box.max_y)};
+    const auto nx = span.width();
+    const auto ny = span.height();
+    if (nx <= 0 || ny <= 0) return {0, 0, -1, -1};
+    if (nx > max_cells_per_item || ny > max_cells_per_item || nx * ny > max_cells_per_item) [[unlikely]] {
+        fail_cell_limit(nx, ny, cell_);
+    }
+    return span;
+}
+
+inline void uniform_grid::insert(std::uint32_t id, const hit_aabb& box, std::uint8_t group) {
+    quantize(box).each([&](auto cx, auto cy, auto starts) {
+        items_.push_back(item{cx, cy, id, group, starts});
+    });
+}
 
 } // namespace wag::container

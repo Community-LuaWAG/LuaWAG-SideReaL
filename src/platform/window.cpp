@@ -606,6 +606,51 @@ void window::destroy() {
     pending_events_ = event_bits::none;
 }
 
+bool window::start_text_input() {
+#if defined(WAG_HAVE_SDL3)
+    return SDL_StartTextInput(as_window(native_handle_));
+#else
+    return false;
+#endif
+}
+
+bool window::stop_text_input() {
+#if defined(WAG_HAVE_SDL3)
+    if (text_input_active()) {
+        auto* win = as_window(native_handle_);
+        SDL_ClearComposition(win);
+        if (!SDL_StopTextInput(win)) {
+            return false;
+        }
+    }
+    // 单窗口：重开或换代时不能接收排队中的旧组合串和提交。
+    SDL_FlushEvents(SDL_EVENT_TEXT_EDITING, SDL_EVENT_TEXT_INPUT);
+#endif
+    return true;
+}
+
+bool window::text_input_active() const {
+#if defined(WAG_HAVE_SDL3)
+    return SDL_TextInputActive(as_window(native_handle_));
+#else
+    return false;
+#endif
+}
+
+bool window::set_text_input_area(int x, int y, int w, int h, int cursor) {
+#if defined(WAG_HAVE_SDL3)
+    const SDL_Rect area{x, y, w, h};
+    return SDL_SetTextInputArea(as_window(native_handle_), &area, cursor);
+#else
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+    (void)cursor;
+    return false;
+#endif
+}
+
 bool window::is_created() const noexcept {
     return native_handle_ != nullptr;
 }
@@ -889,7 +934,7 @@ bool gamepad_handle_event(const SDL_Event& e) noexcept {
     }
 }
 
-/// SDL 输入事件 → 引擎 POD。返回 false 表示"不是输入事件"。
+/// SDL 输入事件 → 引擎事件。返回 false 表示"不是输入事件"。
 ///
 /// 【它不做的两件事】
 ///   · 不判断"要不要"：repeat 过滤是输入层的语义（I4），这里只把标志带下去；
@@ -899,8 +944,18 @@ bool gamepad_handle_event(const SDL_Event& e) noexcept {
 ///   而 space::transform 的目标域也是窗口坐标（喂给 recompute 的是窗口尺寸）
 ///   ⇒ 两边同单位。不要在平台层再乘显示比例；本平台窗口尺寸与像素同值。
 [[nodiscard]] bool translate_input_event(const SDL_Event& e,
-                                         input_event& out) noexcept {
+                                         input_event& out) {
     switch (e.type) {
+    case SDL_EVENT_TEXT_INPUT:
+        out.type = input_event_type::text_input;
+        out.text = e.text.text ? e.text.text : "";
+        return true;
+    case SDL_EVENT_TEXT_EDITING:
+        out.type = input_event_type::text_editing;
+        out.text = e.edit.text ? e.edit.text : "";
+        out.start = e.edit.start;
+        out.length = e.edit.length;
+        return true;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
         out.type = (e.type == SDL_EVENT_KEY_DOWN)
@@ -960,10 +1015,16 @@ bool gamepad_handle_event(const SDL_Event& e) noexcept {
 ///   ⇒ 若消费方读 bits 来推状态，失焦的下一帧就会"恢复"
 ///     （症状：暂停闪一下）。
 ///   ⇒ 所以焦点状态单独记在 `window::focused_` 上，由本函数顺手更新。
-void note_event(event_bits& bits, bool& focused, input_sink* sink,
-                const SDL_Event& e) noexcept {
+void note_event(const window& win, event_bits& bits, bool& focused, input_sink* sink,
+                const SDL_Event& e) {
     // ---- gamepad 事件：先交给设备管理 ----
     if (gamepad_handle_event(e)) {
+        return;
+    }
+
+    // 焦点钩子在整批泵完后才执行，失焦后的同批文本已不属于当前会话。
+    if ((e.type == SDL_EVENT_TEXT_INPUT || e.type == SDL_EVENT_TEXT_EDITING) &&
+        (!focused || has_bit(bits, event_bits::focus_lost) || !win.text_input_active())) {
         return;
     }
 
@@ -1023,7 +1084,7 @@ void window::pump_events() {
 #if defined(WAG_HAVE_SDL3)
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
-        note_event(pending_events_, focused_, input_sink_, e);
+        note_event(*this, pending_events_, focused_, input_sink_, e);
     }
 #endif
     // DPI 变化不需要设位：get_display_scale() 每次调用都会重新取。
@@ -1044,7 +1105,7 @@ void window::wait_events_or_timeout(int timeout_ms) {
         // 不等待：只抽一次队列。这与 pump_events 同义，但走同一条映射。
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
-            note_event(pending_events_, focused_, input_sink_, e);
+            note_event(*this, pending_events_, focused_, input_sink_, e);
         }
         return;
     }
@@ -1061,7 +1122,7 @@ void window::wait_events_or_timeout(int timeout_ms) {
             // 超时（没有事件）⇒ 等到了，收工。
             break;
         }
-        note_event(pending_events_, focused_, input_sink_, e);
+        note_event(*this, pending_events_, focused_, input_sink_, e);
     }
 #else
     // 【这一支**必须存在** —— 它修的是一个真实的警告，不是装饰】

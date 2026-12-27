@@ -130,6 +130,8 @@ public:
  /// 【不清 down】新状态首帧仍应看到"玩家当前按住"，而不是要求松手重按。
     void prepare_reload() noexcept;
 
+    void cancel_text_editing();
+
  // -------------------------------------------------------------------------
  // 手柄查询（2026-11-19，V1）
  // -------------------------------------------------------------------------
@@ -226,6 +228,7 @@ private:
  // ---- 事件批次（2026-11-16）----
  /// feed 累积的**下一帧**的批次；sample 时换出到 frame_events_。
     std::vector<platform::input_event> pending_events_;
+    bool composing_ = false;
 
  /// 本帧批次（sample 换入；下一帧 sample 换掉）。
     std::vector<platform::input_event> frame_events_;

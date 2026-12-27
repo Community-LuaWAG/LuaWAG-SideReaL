@@ -880,14 +880,23 @@ void frame_pipeline::stage_event_consume(engine& eng) {
  // 【只在该位出现的那一帧调】`ev` 是"本帧发生过什么"，取走即清零。
  // ⇒ 失焦后持续失焦的每一帧**不会**重复调用 —— 与"暂停源读状态"是两件事：
  // 源读状态（否则会闪），钩子读事件（否则每帧都调）。
-    if (has_bit(ev, platform::event_bits::focus_gained)) {
+    const bool gained = has_bit(ev, platform::event_bits::focus_gained);
+    // 同一批先失焦再得焦时，允许得焦钩子重新开启输入。
+    if (gained && !eng.window().has_focus()) {
         script::call_hook(eng.script(), script::hook::on_focus_gain, fs);
     }
     if (has_bit(ev, platform::event_bits::focus_lost)) {
  // 【清键放在钩子之前】先让"按住"归零，再通知脚本 ——
  // 否则脚本在 on_focus_lose 里读到的还是"按住"（见）。
         eng.input_system().clear_down();
+        if (!eng.window().stop_text_input()) {
+            log::warn("input", "失焦时停止文本输入失败");
+        }
+        eng.input_system().cancel_text_editing();
         script::call_hook(eng.script(), script::hook::on_focus_lose, fs);
+    }
+    if (gained && eng.window().has_focus()) {
+        script::call_hook(eng.script(), script::hook::on_focus_gain, fs);
     }
 
  // 【其余位的处置】

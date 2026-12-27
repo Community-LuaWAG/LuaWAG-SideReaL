@@ -803,6 +803,9 @@ void engine::begin_reload_gate() noexcept {
  // 重载事务期间旧 Lua 不得再跑钩子/绘制/control。
  // 同时关绘制相位门；解除闸门后由下一帧的阶段 7 重新打开。
     reloading_ = true;
+    if (!window().stop_text_input()) {
+        log::warn("reload", "停止旧代文本输入失败");
+    }
     set_draw_phase(false, render_stage::none);
 }
 

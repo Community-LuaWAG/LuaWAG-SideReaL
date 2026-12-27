@@ -385,19 +385,28 @@ void main() {
 // -----------------------------------------------------------------------------
 // 着色器编译辅助
 //
-// 【失败即 L3 终止】编译/链接失败 = 这台环境跑不了本引擎 =
-// 不可降级的资源失败。绝不静默（黑屏不报错是这类失败最坏的形态）。
-// 【信息里必须带 info log】GL 的编译错误只有它有（带行号）。
-// 【按档守卫】它们唯一的调用者是 init_gl_resources_（SDL3 档）——
-// 无依赖档下没人用 ⇒ 不守卫会有 -Wunused-function 警告。
-// -----------------------------------------------------------------------------
+// 内建管线失败时无法启动。脚本资源复用相同的 GL 操作，清理候选后交还 Lua。
 #if defined(WAG_HAVE_SDL3)
+[[noreturn]] void fail_resource(std::string_view name, const char* path,
+                                std::string_view stage, std::string_view detail) {
+    error_value e;
+    e.cls = error_class::resource_failure;
+    e.where = stage;
+    e.sentence = stage;
+    e.resource_name = name;
+    if (path) e.resource_path = path;
+    e.got = detail;
+    fail_boundary(e);
+}
 
-/// 编译单个着色器阶段。失败 ⇒ L3 终止（log::terminate 不返回）。
-gl_api::uint_t compile_stage(const gl_api::enum_t type,
-                             const char* source,
-                             const char* stage_name) {
+using shader_log = char[4096];
+
+gl_api::uint_t try_compile_stage(gl_api::enum_t type, const char* source, shader_log& info) {
     const gl_api::uint_t sh = gl_api::create_shader(type);
+    if (!sh) {
+        std::snprintf(info, sizeof(info), "glCreateShader GL error 0x%X", gl_api::get_error());
+        return 0;
+    }
  // length 传 nullptr = 按 NUL 结尾读（GL 规范明写的行为）。
     gl_api::shader_source(sh, 1, &source, nullptr);
     gl_api::compile_shader(sh);
@@ -405,25 +414,34 @@ gl_api::uint_t compile_stage(const gl_api::enum_t type,
     gl_api::int_t ok = 0;
     gl_api::get_shader_iv(sh, gl_api::compile_status, &ok);
     if (ok == 0) {
-        char info[1024];
         gl_api::get_shader_info_log(sh, sizeof(info), nullptr, info);
         info[sizeof(info) - 1] = '\0';
-        log::terminate("draw", log::format("着色器编译失败",
-                                   std::string(stage_name) + " | " + info));
+        gl_api::delete_shader(sh);
+        return 0;
     }
     return sh;
 }
+gl_api::uint_t compile_stage(gl_api::enum_t type, const char* source, const char* stage_name) {
+    shader_log info{};
+    const auto shader = try_compile_stage(type, source, info);
+    if (!shader) {
+        log::terminate("draw", log::format("着色器编译失败", std::string(stage_name) + " | " + info));
+    }
+    return shader;
+}
 
-/// 链接程序。失败 ⇒ L3 终止。
-///
 /// @param bind_standard_attribs
 /// true = 链接前把 a_pos/a_uv/a_color/a_z 固定到 0/1/2/3。
 /// 16 个管线变体必须传 true：它们共用一个 VAO（的批状态变体），
 /// 而 GL 不保证不同 program 会把同名属性分到同一 location。
 /// 自定义/探测着色器传 false，保留它们自己的接口。
-gl_api::uint_t link_stage(const gl_api::uint_t vs, const gl_api::uint_t fs,
-                          bool bind_standard_attribs = false) {
+gl_api::uint_t try_link_stage(gl_api::uint_t vs, gl_api::uint_t fs,
+                               bool bind_standard_attribs, shader_log& info) {
     const gl_api::uint_t prog = gl_api::create_program();
+    if (!prog) {
+        std::snprintf(info, sizeof(info), "glCreateProgram GL error 0x%X", gl_api::get_error());
+        return 0;
+    }
     gl_api::attach_shader(prog, vs);
     gl_api::attach_shader(prog, fs);
     if (bind_standard_attribs) {
@@ -437,12 +455,19 @@ gl_api::uint_t link_stage(const gl_api::uint_t vs, const gl_api::uint_t fs,
     gl_api::int_t ok = 0;
     gl_api::get_program_iv(prog, gl_api::link_status, &ok);
     if (ok == 0) {
-        char info[1024];
         gl_api::get_program_info_log(prog, sizeof(info), nullptr, info);
         info[sizeof(info) - 1] = '\0';
-        log::terminate("draw", log::format("着色器程序链接失败", info));
+        gl_api::delete_program(prog);
+        return 0;
     }
     return prog;
+}
+
+gl_api::uint_t link_stage(gl_api::uint_t vs, gl_api::uint_t fs, bool bind_standard_attribs = false) {
+    shader_log info{};
+    const auto program = try_link_stage(vs, fs, bind_standard_attribs, info);
+    if (!program) log::terminate("draw", log::format("着色器程序链接失败", info));
+    return program;
 }
 
 #endif // WAG_HAVE_SDL3（着色器编译辅助）
@@ -1291,7 +1316,7 @@ void renderer::draw_shader_probe() {
 // 【它是一维批状态】程序变 ⇒ flush（与混合/纹理同类）。
 // 【它同时改变坐标语义】开了它 ⇒ 顶点按整帧像素解释（不做世界变换），
 // `v_uv` 归一化到该四边形。实现落在 draw_vertices 里（见那段注释）。
-// 【失败 = L3】编译/链接失败会终止（与"资源加载失败即 L3"一致）。
+// 资源错误可捕获；只有成功发布才会使旧句柄失效。
 // =============================================================================
 
 const renderer::custom_shader* renderer::find_shader_(
@@ -1358,7 +1383,27 @@ void renderer::update_shader_watermark_() {
     }
 }
 
-std::uint32_t renderer::load_shader(const std::string& name, const char* path) {
+#if defined(WAG_HAVE_SDL3)
+void renderer::check_shader_retirement_(std::string_view name, const char* path) const {
+    if (retired_shaders_.size() >= retired_shader_cap) {
+        fail_resource(name, path, "本帧退役的着色器过多", "退役队列已满（上限 128）");
+    }
+}
+
+void renderer::retire_shader_(custom_shader& shader) {
+    if (retired_shaders_.size() + 1 >= retired_shader_warn && !retired_shader_warned_) {
+        retired_shader_warned_ = true;
+        log::record("资源", log::format("本帧退役着色器达 32（上限 128）",
+            std::to_string(retired_shaders_.size() + 1) + " 个 | " + shader.name));
+    }
+    const auto next_gen = shader.gen + 1;
+    retired_shaders_.push_back(std::move(shader));
+    shader = custom_shader{};
+    shader.gen = next_gen;
+}
+#endif
+
+std::uint32_t renderer::load_shader(std::string_view name, const char* path) {
 #if defined(WAG_HAVE_SDL3)
     const auto load_t0 = std::chrono::steady_clock::now();
     if (path == nullptr) {
@@ -1369,49 +1414,36 @@ std::uint32_t renderer::load_shader(const std::string& name, const char* path) {
         e.got = "nullptr";
         e.want = "非空的片元着色器路径";
         e.sentence = "加载着色器失败：路径为空";
+        e.resource_name = name;
         fail_boundary(e);
     }
- // 【同名覆盖】与图片一致：先卸掉旧的，否则表里会堆同名项。
- // overwrite 的“卸载→加载”是同一个操作：水位只在最终 load 后更新，
- // 否则每覆盖一次都会“掉下水位再升上来”，重复刷 80% 日志。
-    shader_load_in_progress_ = true;
-    unload_shader(name);
-
-    if (shader_count() >= shader_capacity) {
- // 【2026-11-10 确认】槽满 ⇒ L3（与图片容量同一条错误等级）。
- // 不再返回 0：0 是"没有着色器"，不能同时兼作"加载失败"。
-        char got_buf[64];
-        std::snprintf(got_buf, sizeof(got_buf), "%zu 个活动槽（上限 %zu）",
-                      shader_count(), shader_capacity);
-        error_value e;
-        e.cls = error_class::resource_failure;
-        e.where = "load_shader 的着色器槽位";
-        e.got = got_buf;
-        e.want = "先 unload 一个不再使用的着色器，或把 32 当作设计上限";
-        e.sentence = "着色器数量已达上限";
-        fail_boundary(e);
+    const auto existing = std::find_if(shaders_.begin(), shaders_.end(),
+        [name](const custom_shader& s) { return s.program && s.name == name; });
+    const bool replacing = existing != shaders_.end();
+    if (replacing) {
+        check_shader_retirement_(name, path);
+    } else if (shader_count() >= shader_capacity) {
+        fail_resource(name, path, "着色器数量已达上限", "32 个活动槽");
     }
 
     std::size_t fsz = 0;
     void* const bytes = SDL_LoadFile(path, &fsz);
-    if (bytes == nullptr) {
- // 【读不到 = L3】资源缺失不是"可降级"，与图片同一条：失败即终止。
-        error_value e;
-        e.cls = error_class::boundary_validation;
-        e.where = "load_shader 的路径";
-        e.got = SDL_GetError();
-        e.want = "一个存在的片元着色器文件（.glsl）";
-        fail_boundary(e);
-    }
-    const gl_api::uint_t fs = compile_stage(
-        gl_api::fragment_shader, static_cast<const char*>(bytes), path);
-    SDL_free(bytes);
+    if (!bytes) fail_resource(name, path, "load_shader 文件读取失败", SDL_GetError());
 
-    const gl_api::uint_t vs = compile_stage(
-        gl_api::vertex_shader, kCustomShaderVertexSource, "内嵌顶点着色器");
-    const gl_api::uint_t prog = link_stage(vs, fs);
+    shader_log info{};
+    const auto fs = try_compile_stage(gl_api::fragment_shader, static_cast<const char*>(bytes), info);
+    SDL_free(bytes);
+    if (!fs) fail_resource(name, path, "片元着色器编译失败", info);
+
+    const auto vs = try_compile_stage(gl_api::vertex_shader, kCustomShaderVertexSource, info);
+    if (!vs) {
+        gl_api::delete_shader(fs);
+        fail_resource(name, path, "顶点着色器编译失败", info);
+    }
+    const auto prog = try_link_stage(vs, fs, false, info);
     gl_api::delete_shader(vs);
     gl_api::delete_shader(fs);
+    if (!prog) fail_resource(name, path, "着色器程序链接失败", info);
 
     custom_shader s;
     s.program = prog;
@@ -1424,35 +1456,23 @@ std::uint32_t renderer::load_shader(const std::string& name, const char* path) {
     s.u_box = gl_api::get_uniform_location(prog, "u_box");
     s.u_tex_size = gl_api::get_uniform_location(prog, "u_tex_size");
 
- // 【复用空槽】槽位下标固定；句柄 = 代数与槽位编码。
-    std::uint32_t slot = 0;
-    bool reused = false;
-    for (std::size_t i = 0; i < shaders_.size(); ++i) {
-        if (shaders_[i].program == 0) {
-            slot = static_cast<std::uint32_t>(i);
-            reused = true;
-            break;
-        }
-    }
-    if (!reused) {
-        slot = static_cast<std::uint32_t>(shaders_.size());
-        shaders_.emplace_back();
-    }
-
+    const auto target = replacing ? existing : std::find_if(shaders_.begin(), shaders_.end(),
+        [](const custom_shader& entry) { return !entry.program; });
+    const auto slot = static_cast<std::uint32_t>(target - shaders_.begin());
+    if (target == shaders_.end()) shaders_.emplace_back();
     custom_shader& dest = shaders_[slot];
-    if (dest.gen == 0) {
-        dest.gen = 1; // 新槽从 1 起；复用槽的 gen 已在卸载时 +1 过
-    }
-    s.gen = dest.gen;
-    dest = s;
-
+    // 已收集项持有 program。只有后续绘制使用的当前绑定跟随换代。
+    const bool bound = replacing && state_.shader_set && find_shader_(state_.shader) == &dest;
+    if (replacing) retire_shader_(dest);
+    s.gen = dest.gen == 0 ? 1 : dest.gen;
+    dest = std::move(s);
     const std::uint32_t handle = (dest.gen << 6) | (slot + 1);
-    log::record("draw", "着色器已加载", name + "（句柄 " + std::to_string(handle) + "）");
-    shader_load_in_progress_ = false;
+    if (bound) state_.shader = handle;
+    log::record("draw", "着色器已加载", dest.name + "（句柄 " + std::to_string(handle) + "）");
     update_shader_watermark_();
     log_load_time_ms(
         "着色器",
-        name,
+        dest.name,
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - load_t0)
             .count());
@@ -1464,45 +1484,16 @@ std::uint32_t renderer::load_shader(const std::string& name, const char* path) {
 #endif
 }
 
-void renderer::unload_shader(const std::string& name) {
+void renderer::unload_shader(std::string_view name) {
 #if defined(WAG_HAVE_SDL3)
     for (custom_shader& s : shaders_) {
         if (s.program != 0 && s.name == name) {
- // 【】本帧退役表上限：超过 128 个 ⇒ L3。
- // 一帧卸载 128 个着色器已经是异常 churn；不能让它无限占 GPU 内存。
-            if (retired_shaders_.size() >= retired_shader_cap) {
-                char got_buf[64];
-                std::snprintf(got_buf, sizeof(got_buf), "%zu 个（上限 %zu）",
-                              retired_shaders_.size(), retired_shader_cap);
-                error_value e;
-                e.cls = error_class::resource_failure;
-                e.where = "unload_shader 的本帧退役队列";
-                e.got = got_buf;
-                e.want = "本帧少卸载一些着色器（它们要活到帧末）";
-                e.sentence = "本帧退役的着色器过多";
-                fail_boundary(e);
-            }
-            if (retired_shaders_.size() + 1 >= retired_shader_warn &&
-                !retired_shader_warned_) {
-                retired_shader_warned_ = true;
-                log::record("资源", log::format("本帧退役着色器达 32（上限 128）",
-                    std::to_string(retired_shaders_.size() + 1) + " 个 | " + name));
-            }
- // 【句柄立刻失效；program 活到帧末】
- // 本帧已收集的绘制项持有的是 program，不是句柄 ⇒ 它们仍能画完。
- // 与图片纹理的 pending_destroy_tex_ 同形。
-            retired_shaders_.push_back(s);
-            const std::uint32_t next_gen = s.gen + 1;
-            s = custom_shader{};
-            s.gen = next_gen;
+            check_shader_retirement_(name, nullptr);
+            retire_shader_(s);
             log::record("draw", "着色器已卸载（program 帧末回收）", name);
         }
     }
- // overwrite 的“卸载→加载”由 load_shader 合起来更新水位；
- // 单独 unload 时在这里更新（否则永远不会掉下 80%）。
-    if (!shader_load_in_progress_) {
-        update_shader_watermark_();
-    }
+    update_shader_watermark_();
 #else
     (void)name;
 #endif
@@ -2614,23 +2605,20 @@ void renderer::warn_if_image_gen_too_high_(const char* name,
             "；重启编辑器/引擎可归零；draw_image / draw_vertices 不受影响"));
 }
 
-void renderer::unload_image_slot_(std::uint32_t slot) {
-    invalidate_hot_images_();
-    image_slot& s = images_[slot];
- // 【2026-10-18 已定：纹理**不在这一刻销毁**，只摘下来放进挂起队列】
- // 原因见 renderer.hpp 的 `pending_destroy_tex_`：
- // 本帧已收集的 draw_item 还持着这个纹理名，而 glBindTexture 要到帧末才发生。
- // 立刻删 ⇒ 帧末绑到已删除的名字 ⇒ 静默黑图（且没有任何报错）。
- // ⚠️ 槽位照旧**立刻**回 free-list —— 槽位复用与纹理存活是两件事，
- // 把槽位也拖到帧末会让"覆盖 = 同槽位 + 代数 +1"这条失效。
-    if (s.tex != 0) {
-        pending_destroy_tex_.push_back(s.tex);
-        s.tex = 0;
-    }
+void renderer::retire_image_(const image_slot& s) {
+    // 本帧已收集的绘制仍持有纹理名和层号，帧末之前不得复用。
+    if (s.tex != 0) pending_destroy_tex_.push_back(s.tex);
     if (s.array_tex != 0 && s.array_layer >= 0) {
         pending_destroy_array_layers_.push_back(
             {s.array_tex, static_cast<std::uint32_t>(s.array_layer)});
     }
+}
+
+void renderer::unload_image_slot_(std::uint32_t slot) {
+    invalidate_hot_images_();
+    image_slot& s = images_[slot];
+    retire_image_(s);
+    s.tex = 0;
     s.array_tex = 0;
     s.array_layer = -1;
     s.array_eligible = false;
@@ -2899,8 +2887,8 @@ bool renderer::create_image_array_texture_(std::uint32_t width,
 #endif
 }
 
-bool renderer::grow_image_array_page_(std::size_t page_index) {
-    invalidate_hot_images_();
+bool renderer::grow_image_array_page_(std::size_t page_index, std::uint32_t replacing,
+                                      array_moves& moved) {
 #if defined(WAG_HAVE_SDL3)
     scoped_array_texture_binding restore_binding;
     if (page_index >= image_array_pages_.size() ||
@@ -2918,7 +2906,6 @@ bool renderer::grow_image_array_page_(std::size_t page_index) {
     const std::uint32_t height = source.height;
     const std::uint32_t capacity = std::min(
         static_cast<std::uint32_t>(max_layers), source.layer_capacity * 2);
-    std::vector<std::pair<std::size_t, std::uint32_t>> moved;
     moved.reserve(source.layer_capacity);
     image_array_page destination;
     destination.width = width;
@@ -2934,7 +2921,6 @@ bool renderer::grow_image_array_page_(std::size_t page_index) {
     }
     if (!create_image_array_texture_(width, height, capacity,
                                      destination.texture)) {
-        log::warn("draw", "纹理数组页扩容分配失败；继续使用原有纹理页");
         return false;
     }
     image_array_pages_.push_back(std::move(destination));
@@ -2949,7 +2935,6 @@ bool renderer::grow_image_array_page_(std::size_t page_index) {
         image_array_pages_.pop_back();
         while (gl_api::get_error() != gl_api::no_error) {
         }
-        log::warn("draw", "纹理数组页扩容 FBO 创建失败；继续使用原有纹理页");
         return false;
     }
 
@@ -2959,7 +2944,7 @@ bool renderer::grow_image_array_page_(std::size_t page_index) {
     bool failed = false;
     for (std::size_t slot = 0; slot < images_.size(); ++slot) {
         const image_slot& image = images_[slot];
-        if (image.array_tex != source_texture || image.array_layer < 0) continue;
+        if (slot == replacing || image.array_tex != source_texture || image.array_layer < 0) continue;
         const std::uint32_t layer =
             image_array_pages_[destination_index].free_layers.back();
         image_array_pages_[destination_index].free_layers.pop_back();
@@ -2994,21 +2979,15 @@ bool renderer::grow_image_array_page_(std::size_t page_index) {
         image_array_pages_.pop_back();
         while (gl_api::get_error() != gl_api::no_error) {
         }
-        log::warn("draw", "纹理数组页扩容复制失败；继续使用原有纹理页");
         return false;
     }
 
-    const gl_api::uint_t destination_texture =
-        image_array_pages_[destination_index].texture;
-    pending_destroy_tex_.push_back(source_texture);
-    for (const auto& [slot, layer] : moved) {
-        images_[slot].array_tex = destination_texture;
-        images_[slot].array_layer = static_cast<int>(layer);
-    }
-    image_array_pages_[page_index].retired = true;
+    // 目标页尚未发布。候选层上传成功后才迁移活动图并退役源页。
     return true;
 #else
     (void)page_index;
+    (void)replacing;
+    (void)moved;
     return false;
 #endif
 }
@@ -3016,8 +2995,8 @@ bool renderer::grow_image_array_page_(std::size_t page_index) {
 bool renderer::upload_image_array_layer_(std::uint32_t width,
                                          std::uint32_t height,
                                          int row_pixels, const void* pixels,
+                                         std::uint32_t replacing,
                                          gl_api::uint_t& texture, int& layer) {
-    invalidate_hot_images_();
     texture = 0;
     layer = -1;
 #if defined(WAG_HAVE_SDL3)
@@ -3032,100 +3011,76 @@ bool renderer::upload_image_array_layer_(std::uint32_t width,
         const image_slot& image = images_[i];
         const auto [image_page_width, image_page_height] =
             image_array_page_extent(image.width, image.height);
-        if (image.tex != 0 && image.array_eligible && image.array_tex == 0 &&
+        if (i != replacing && image.tex != 0 && image.array_eligible && image.array_tex == 0 &&
             image_page_width == page_width && image_page_height == page_height)
             ungrouped.push_back(i);
     }
-    std::size_t page_index = image_array_pages_.size();
+    const auto original_pages = image_array_pages_.size();
+    std::size_t page_index = original_pages;
     const std::size_t needed_layers = ungrouped.size() + 1;
-    bool matching_page = false;
-    for (std::size_t i = 0; i < image_array_pages_.size(); ++i) {
-        const image_array_page& page = image_array_pages_[i];
-        if (!page.retired && page.width == page_width && page.height == page_height) {
-            matching_page = true;
-        }
-        if (!page.retired && page.width == page_width && page.height == page_height) {
-            if (page.free_layers.size() >= needed_layers) {
-                page_index = i;
-                break;
-            }
-            if (page_index == image_array_pages_.size() &&
-                !page.free_layers.empty()) {
-                page_index = i;
-            }
-        }
+    for (std::size_t i = 0; i < original_pages; ++i) {
+        const auto& page = image_array_pages_[i];
+        if (page.retired || page.width != page_width || page.height != page_height) continue;
+        page_index = i;
+        if (page.free_layers.size() >= needed_layers) break;
     }
+    // 只有一张同规格图片时保留独立纹理。
+    if (ungrouped.empty() && page_index == original_pages) return true;
 
-    if (page_index < image_array_pages_.size() &&
+    array_moves moved;
+    auto source_index = original_pages;
+    if (page_index == original_pages ||
         image_array_pages_[page_index].free_layers.size() < needed_layers) {
-        if (grow_image_array_page_(page_index)) {
-            page_index = image_array_pages_.size() - 1;
-        } else {
-            page_index = image_array_pages_.size();
-        }
-    } else if (page_index == image_array_pages_.size() && matching_page) {
-        for (std::size_t i = 0; i < image_array_pages_.size(); ++i) {
-            const image_array_page& page = image_array_pages_[i];
-            if (!page.retired && page.width == page_width && page.height == page_height) {
-                if (grow_image_array_page_(i)) {
-                    page_index = image_array_pages_.size() - 1;
-                }
-                break;
-            }
-        }
-    }
-
-    if (ungrouped.empty() && !matching_page && page_index == image_array_pages_.size()) {
-        return false;
-    }
-
-    bool created_page = false;
-    if (page_index == image_array_pages_.size()) {
         GLint max_layers = 0;
         glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &max_layers);
-        if (max_layers < 2) return false;
-        std::uint32_t capacity = std::min(
-            image_array_page_layers, static_cast<std::uint32_t>(max_layers));
-        while (capacity < needed_layers &&
-               capacity < static_cast<std::uint32_t>(max_layers)) {
-            capacity = std::min(capacity * 2, static_cast<std::uint32_t>(max_layers));
+        if (page_index < original_pages && max_layers > 0 &&
+            image_array_pages_[page_index].layer_capacity < static_cast<std::uint32_t>(max_layers)) {
+            source_index = page_index;
+            if (!grow_image_array_page_(source_index, replacing, moved)) return false;
+            page_index = original_pages;
+        } else {
+            if (max_layers < 2) return false;
+            std::uint32_t capacity = std::min(
+                image_array_page_layers, static_cast<std::uint32_t>(max_layers));
+            while (capacity < needed_layers &&
+                   capacity < static_cast<std::uint32_t>(max_layers)) {
+                capacity = std::min(capacity * 2, static_cast<std::uint32_t>(max_layers));
+            }
+            if (capacity < needed_layers) return false;
+            image_array_page page;
+            page.width = page_width;
+            page.height = page_height;
+            page.layer_capacity = capacity;
+            page.free_layers.reserve(capacity);
+            for (std::uint32_t i = capacity; i > 0; --i) page.free_layers.push_back(i - 1);
+            image_array_pages_.reserve(image_array_pages_.size() + 1);
+            if (!create_image_array_texture_(page_width, page_height, capacity, page.texture)) return false;
+            image_array_pages_.push_back(std::move(page));
+            page_index = original_pages;
         }
-        if (capacity < needed_layers) return false;
-        image_array_page page;
-        page.width = page_width;
-        page.height = page_height;
-        page.layer_capacity = capacity;
-        page.free_layers.reserve(capacity);
-        for (std::uint32_t i = capacity; i > 0; --i) page.free_layers.push_back(i - 1);
-        image_array_pages_.reserve(image_array_pages_.size() + 1);
-        if (!create_image_array_texture_(page_width, page_height, capacity, page.texture)) return false;
-        image_array_pages_.push_back(std::move(page));
-        page_index = image_array_pages_.size() - 1;
-        created_page = true;
     }
-    const auto rollback_new_empty_page = [&] {
-        if (created_page && page_index + 1 == image_array_pages_.size() &&
-            image_array_pages_[page_index].free_layers.size() ==
-                image_array_pages_[page_index].layer_capacity) {
-            gl_api::delete_textures(1, &image_array_pages_[page_index].texture);
+
+    image_array_page& page = image_array_pages_[page_index];
+    const auto discard_page = [&] {
+        if (page_index == original_pages) {
+            gl_api::delete_textures(1, &page.texture);
             image_array_pages_.pop_back();
-            created_page = false;
         }
     };
-
+    if (page.free_layers.size() < needed_layers) {
+        discard_page();
+        return false;
+    }
+    // 只写空闲层，最后一次上传成功前不弹栈也不修改任何活动槽。
+    auto available = page.free_layers.size();
     if (!ungrouped.empty()) {
-        if (image_array_pages_[page_index].free_layers.size() < needed_layers) {
-            rollback_new_empty_page();
-            return false;
-        }
-        std::vector<std::pair<std::size_t, std::uint32_t>> promoted;
-        promoted.reserve(ungrouped.size());
+        moved.reserve(moved.size() + ungrouped.size());
         gl_api::uint_t fbos[2] = {};
         gl_api::gen_framebuffers(2, fbos);
         const gl_api::enum_t fbo_error = gl_api::get_error();
         if (fbos[0] == 0 || fbos[1] == 0 || fbo_error != gl_api::no_error) {
             gl_api::delete_framebuffers(2, fbos);
-            rollback_new_empty_page();
+            discard_page();
             while (gl_api::get_error() != gl_api::no_error) {
             }
             return false;
@@ -3139,7 +3094,7 @@ bool renderer::upload_image_array_layer_(std::uint32_t width,
         glDisable(GL_SCISSOR_TEST);
         bool failed = false;
         for (std::size_t slot : ungrouped) {
-            const std::uint32_t target_layer = image_array_pages_[page_index].free_layers.back();
+            const auto target_layer = page.free_layers[--available];
             gl_api::framebuffer_texture_2d(gl_api::read_framebuffer,
                                             gl_api::color_attachment0, GL_TEXTURE_2D,
                                             images_[slot].tex, 0);
@@ -3184,8 +3139,7 @@ bool renderer::upload_image_array_layer_(std::uint32_t width,
                 failed = true;
                 break;
             }
-            image_array_pages_[page_index].free_layers.pop_back();
-            promoted.emplace_back(slot, target_layer);
+            moved.emplace_back(slot, target_layer);
         }
         gl_api::bind_framebuffer(gl_api::read_framebuffer,
                                  static_cast<gl_api::uint_t>(previous_read));
@@ -3194,33 +3148,14 @@ bool renderer::upload_image_array_layer_(std::uint32_t width,
         if (scissor_was) glEnable(GL_SCISSOR_TEST);
         gl_api::delete_framebuffers(2, fbos);
         if (failed) {
-            if (created_page) {
-                gl_api::delete_textures(1, &image_array_pages_[page_index].texture);
-                image_array_pages_.pop_back();
-                created_page = false;
-            } else {
-                for (std::size_t i = 0; i < promoted.size(); ++i)
-                    image_array_pages_[page_index].free_layers.push_back(promoted[i].second);
-            }
+            discard_page();
             while (gl_api::get_error() != gl_api::no_error) {
             }
-            log::warn("draw", "单张纹理加入数组页失败；继续使用有效的 2D 纹理");
             return false;
-        }
-        const gl_api::uint_t page_texture = image_array_pages_[page_index].texture;
-        for (const auto& [slot, promoted_layer] : promoted) {
-            images_[slot].array_tex = page_texture;
-            images_[slot].array_layer = static_cast<int>(promoted_layer);
-            images_[slot].set_array_extent(page_width, page_height);
         }
     }
 
-    image_array_page& page = image_array_pages_[page_index];
-    if (page.free_layers.empty()) {
-        rollback_new_empty_page();
-        return false;
-    }
-    const std::uint32_t layer_index = page.free_layers.back();
+    const auto layer_index = page.free_layers[--available];
     std::vector<std::uint8_t> padded_pixels;
     const void* upload_pixels = pixels;
     std::uint32_t upload_width = width;
@@ -3259,11 +3194,20 @@ bool renderer::upload_image_array_layer_(std::uint32_t width,
     if (upload_row_pixels != static_cast<int>(upload_width))
         gl_api::pixel_store_i(GL_UNPACK_ROW_LENGTH, 0);
     if (gl_api::get_error() != gl_api::no_error) {
-        rollback_new_empty_page();
-        log::warn("draw", "纹理数组层上传失败；继续使用有效的 2D 纹理");
+        discard_page();
         return false;
     }
-    page.free_layers.pop_back();
+    if (source_index != original_pages) {
+        auto& source = image_array_pages_[source_index];
+        pending_destroy_tex_.push_back(source.texture);
+        source.retired = true;
+    }
+    for (const auto& [slot, target] : moved) {
+        images_[slot].array_tex = page.texture;
+        images_[slot].array_layer = static_cast<int>(target);
+        images_[slot].set_array_extent(page_width, page_height);
+    }
+    page.free_layers.resize(available);
     texture = page.texture;
     layer = static_cast<int>(layer_index);
     return true;
@@ -3272,12 +3216,42 @@ bool renderer::upload_image_array_layer_(std::uint32_t width,
     (void)height;
     (void)row_pixels;
     (void)pixels;
+    (void)replacing;
     return false;
 #endif
 }
 
-std::uint64_t renderer::load_image_from_file(const char* name, const char* path) {
+#if defined(WAG_HAVE_SDL3)
+std::uint32_t renderer::image_load_slot_(const char* name, const char* path) const {
+    const auto existing = image_by_name_.find(name);
+    if (existing != image_by_name_.end()) return existing->second;
+    if (!image_free_.empty()) return image_free_.back();
+    if (images_.size() >= image_family_capacity) {
+        fail_resource(name, path, "图片族的槽位已满", "请先卸载图片");
+    }
+    return static_cast<std::uint32_t>(images_.size());
+}
+
+std::uint64_t renderer::publish_image_(std::uint32_t slot, image_slot&& candidate) {
+    if (slot < images_.size() && images_[slot].tex != 0) {
+        retire_image_(images_[slot]);
+        candidate.gen = images_[slot].gen + 1;
+    } else {
+        if (slot == images_.size()) images_.emplace_back();
+        else image_free_.pop_back();
+        candidate.gen = images_[slot].gen == 0 ? 1 : images_[slot].gen;
+        image_by_name_.emplace(candidate.name, slot);
+    }
+    // 新槽自带空帧表、零锚点；同名替换沿用原名字映射。
+    images_[slot] = std::move(candidate);
     invalidate_hot_images_();
+    warn_if_image_gen_too_high_(images_[slot].name.c_str(), slot);
+    update_image_watermark_();
+    return (static_cast<std::uint64_t>(images_[slot].gen) << 21) | slot;
+}
+#endif
+
+std::uint64_t renderer::load_image_from_file(const char* name, const char* path) {
 #if defined(WAG_HAVE_SDL3)
     const auto load_t0 = std::chrono::steady_clock::now();
  // ---- ① 参数 ----
@@ -3287,8 +3261,11 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
         e.where = "load_image_from_file 的 name / path";
         e.got = (name == nullptr || *name == '\0') ? "name 为空" : "path 为空";
         e.want = "非空图片名 + 非空路径（路径由脚本侧按安装根拼好）";
+        if (name) e.resource_name = name;
+        if (path) e.resource_path = path;
         fail_boundary(e);
     }
+    const auto slot = image_load_slot_(name, path);
 
  // ---- ② 解码：用 **SDL3 核心自带的 SDL_LoadPNG**（零新依赖）----
  // 先按扩展名选：.png ⇒ SDL_LoadPNG，.bmp ⇒ SDL_LoadBMP。
@@ -3306,34 +3283,18 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
         } else if (is_bmp) {
             raw = SDL_LoadBMP(path);
         } else {
-            error_value e;
-            e.cls = error_class::resource_failure;
-            e.where = "load_image_from_file 的格式";
-            e.got = (dot != nullptr) ? dot : "（无扩展名）";
-            e.want = "第一版只解 .png / .bmp（SDL3 核心自带的那两个加载器）";
-            fail_boundary(e);
+            fail_resource(name, path, "load_image_from_file 格式错误", "只支持 PNG / BMP");
         }
     }
     if (raw == nullptr) {
-        error_value e;
-        e.cls = error_class::resource_failure;
-        e.where = "load_image_from_file 的解码";
-        e.got = SDL_GetError();
-        e.want = "一个可读的 PNG / BMP 文件";
-        e.sentence = "图片解码失败（引擎必需件缺失？）";
-        fail_boundary(e);
+        fail_resource(name, path, "图片解码失败", SDL_GetError());
     }
 
  // ---- ③ 统一成 RGBA8（内存序 R,G,B,A —— 正是 GL_RGBA/GL_UNSIGNED_BYTE）----
     SDL_Surface* rgba = SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32);
     SDL_DestroySurface(raw);
     if (rgba == nullptr) {
-        error_value e;
-        e.cls = error_class::resource_failure;
-        e.where = "load_image_from_file 的格式转换";
-        e.got = SDL_GetError();
-        e.want = "能转成 RGBA32 的表面";
-        fail_boundary(e);
+        fail_resource(name, path, "图片格式转换失败", SDL_GetError());
     }
 
     const int px_w = rgba->w;
@@ -3341,40 +3302,7 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
     const int pitch = rgba->pitch;
     if (px_w <= 0 || px_h <= 0 || rgba->pixels == nullptr) {
         SDL_DestroySurface(rgba);
-        error_value e;
-        e.cls = error_class::resource_failure;
-        e.where = "load_image_from_file 的尺寸";
-        e.got = "宽或高为 0";
-        e.want = "> 0";
-        fail_boundary(e);
-    }
-
- // ---- ④ 槽位（同族同名 ⇒ 覆盖 = 卸载 + 加载）----
-    std::uint32_t slot = 0;
-    {
-        const auto it = image_by_name_.find(name);
-        if (it != image_by_name_.end()) {
-            slot = it->second;
-            unload_image_slot_(slot);
- // unload 已把槽位推回 free-list ⇒ 立刻取回同一槽位：
- // "覆盖"的语义是**同槽位 + 代数 +1**，不是换槽位。
-            image_free_.pop_back();
-        } else if (!image_free_.empty()) {
-            slot = image_free_.back();
-            image_free_.pop_back();
-        } else {
-            if (images_.size() >= image_family_capacity) {
-                SDL_DestroySurface(rgba);
-                error_value e;
-                e.cls = error_class::resource_failure;
-                e.where = "load_image_from_file 的图片槽位";
-                e.got = "图片族的槽位已满";
-                e.want = "先 Unload 一些图片（容量见 image_family_capacity）";
-                fail_boundary(e);
-            }
-            slot = static_cast<std::uint32_t>(images_.size());
-            images_.push_back(image_slot{});
-        }
+        fail_resource(name, path, "图片尺寸无效", "需要正宽高及有效 RGBA 像素");
     }
 
  // ---- ⑤ 建纹理并上传（独立纹理 ⇒ 逐图片过滤天然成立）----
@@ -3385,15 +3313,13 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
     }
     gl_api::uint_t tex = 0;
     gl_api::gen_textures(1, &tex);
-    if (tex == 0) {
+    const auto create_err = gl_api::get_error();
+    if (!tex || create_err != gl_api::no_error) {
+        if (tex) gl_api::delete_textures(1, &tex);
         SDL_DestroySurface(rgba);
-        error_value e;
-        e.cls = error_class::resource_failure;
-        e.where = "load_image_from_file 的纹理创建";
-        e.got = "glGenTextures 返回 0";
-        e.want = "一个可用的纹理名（显存/驱动正常）";
-        e.sentence = "图片纹理创建失败（显卡/驱动无法分配纹理）";
-        fail_boundary(e);
+        char detail[80];
+        std::snprintf(detail, sizeof(detail), "glGenTextures 返回 %u, GL error 0x%X", tex, create_err);
+        fail_resource(name, path, "图片纹理创建失败", detail);
     }
     gl_api::bind_texture(GL_TEXTURE_2D, tex);
  // 【过滤 = nearest】全局默认是最近邻（像素风/锐利）；照片那种才用 linear。
@@ -3428,49 +3354,32 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
         char got_buf[64];
         std::snprintf(got_buf, sizeof(got_buf), "GL error 0x%X",
                       static_cast<unsigned>(upload_err));
-        error_value e;
-        e.cls = error_class::resource_failure;
-        e.where = "load_image_from_file 的纹理上传";
-        e.got = got_buf;
-        e.want = "glTexImage2D 成功（显存/驱动正常）";
-        e.sentence = "图片纹理上传失败（常见原因是显存不足；见 GL 错误码）";
-        fail_boundary(e);
+        fail_resource(name, path, "图片纹理上传失败 glTexImage2D", got_buf);
     }
 
     gl_api::uint_t array_tex = 0;
     int array_layer = -1;
     const auto [array_width, array_height] = image_array_page_extent(
         static_cast<std::uint32_t>(px_w), static_cast<std::uint32_t>(px_h));
-    const bool array_uploaded = array_width != 0 &&
+    const bool prepared = array_width == 0 ||
         upload_image_array_layer_(
             static_cast<std::uint32_t>(px_w), static_cast<std::uint32_t>(px_h),
-            row_pixels, rgba->pixels, array_tex, array_layer);
-
+            row_pixels, rgba->pixels, slot, array_tex, array_layer);
     SDL_DestroySurface(rgba);
-
- // ---- ⑥ 落槽 + 名字表 ----
-    image_slot& s = images_[slot];
- // 【 / 】复用槽位：先清掉上一张图的帧表与锚点。
-    s.frames.clear();
-    s.ax = 0.0f;
-    s.ay = 0.0f;
-    s.tex = tex;
-    s.array_tex = array_uploaded ? array_tex : 0;
-    s.array_layer = array_uploaded ? array_layer : -1;
-    s.array_eligible = array_width != 0;
-    s.set_extent(static_cast<std::uint32_t>(px_w), static_cast<std::uint32_t>(px_h));
-    if (array_uploaded) s.set_array_extent(array_width, array_height);
-    s.name = name;
- // 【代数：只在"从未用过"时置 1】回收槽位的 gen 已经在 unload 里 +1 过了。
- // ⚠️ 千万不要写成"if (没复用) gen = 1"：从 free-list 取到的槽位也是
- // "没复用"的，那样会把 gen 重置回 1 ⇒ **半死的旧句柄被复活**
- // （旧句柄正是 gen==1 那一代）。判据只认"槽位从未用过"：gen == 0。
-    if (s.gen == 0) {
-        s.gen = 1;
+    if (!prepared) {
+        gl_api::delete_textures(1, &tex);
+        fail_resource(name, path, "图片数组页准备失败", "纹理数组分配、复制或上传失败");
     }
-    image_by_name_[name] = slot;
-    warn_if_image_gen_too_high_(name, slot);
-    update_image_watermark_();
+
+    image_slot candidate;
+    candidate.name = name;
+    candidate.tex = tex;
+    candidate.array_tex = array_tex;
+    candidate.array_layer = array_layer;
+    candidate.array_eligible = array_width != 0;
+    candidate.set_extent(static_cast<std::uint32_t>(px_w), static_cast<std::uint32_t>(px_h));
+    if (array_tex) candidate.set_array_extent(array_width, array_height);
+    const auto handle = publish_image_(slot, std::move(candidate));
     log_load_time_ms(
         "图片",
         name,
@@ -3478,8 +3387,7 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
             std::chrono::steady_clock::now() - load_t0)
             .count());
 
-    return (static_cast<std::uint64_t>(s.gen) << 21) |
-           static_cast<std::uint64_t>(slot);
+    return handle;
 #else
     (void)name;
     (void)path;
@@ -3490,7 +3398,6 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
 std::uint64_t renderer::load_image_from_snapshot(const char* name,
                                                  double x, double y,
                                                  double w, double h) {
-    invalidate_hot_images_();
 #if defined(WAG_HAVE_SDL3)
     const auto load_t0 = std::chrono::steady_clock::now();
  // ---- ① 参数与状态前置 ----
@@ -3499,7 +3406,8 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
         e.cls = error_class::boundary_validation;
         e.where = "load_image_from_snapshot 的 name";
         e.got = (name == nullptr) ? "nullptr" : "空字符串";
-        e.want = "非空图片名（落进图片族：覆盖=卸载+加载、可 Unload/FreeRes）";
+        e.want = "非空图片名（落进图片族：成功覆盖后换代、可 Unload/FreeRes）";
+        if (name) e.resource_name = name;
         fail_boundary(e);
     }
     if (!staged_valid_) {
@@ -3508,6 +3416,7 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
         e.where = "load_image_from_snapshot 的快照来源";
         e.got = "快照尚未生成";
         e.want = "至少跑过一帧的阶段 10（捕获读的是上一帧的快照）";
+        e.resource_name = name;
         fail_boundary(e);
     }
  // 【2026-11-10 】x/y/w/h 必须是有限实数；w/h > 0。
@@ -3521,6 +3430,7 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
         e.got = "非有限值或宽高非正";
         e.want = "有限实数，且 w/h > 0";
         e.sentence = "快照取图矩形不是有限实数";
+        e.resource_name = name;
         fail_boundary(e);
     }
 
@@ -3564,6 +3474,7 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
         e.where = "load_image_from_snapshot 的取图矩形";
         e.got = detail;
         e.want = "完全落在快照范围内（不静默裁剪）";
+        e.resource_name = name;
         fail_boundary(e);
     }
 
@@ -3585,109 +3496,76 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
         e.where = "load_image_from_snapshot 的取图矩形";
         e.got = detail;
         e.want = "取整后仍 > 0 像素（亚像素矩形无法取图）";
+        e.resource_name = name;
         fail_boundary(e);
     }
     const int px_w = static_cast<int>(x1 - x0);
     const int px_h = static_cast<int>(src_y1 - src_y0);
 
- // ---- ③ 覆盖 = 卸载 + 加载（同族同名 ⇒ 旧句柄自动失效）----
-    const auto existing = image_by_name_.find(name);
-    if (existing != image_by_name_.end()) {
-        unload_image_slot_(existing->second);
+    const auto slot = image_load_slot_(name, nullptr);
+    while (gl_api::get_error() != gl_api::no_error) {}
+    gl_api::uint_t tex = 0;
+    gl_api::gen_textures(1, &tex);
+    const auto create_err = gl_api::get_error();
+    if (!tex || create_err != gl_api::no_error) {
+        if (tex) gl_api::delete_textures(1, &tex);
+        char detail[80];
+        std::snprintf(detail, sizeof(detail), "glGenTextures 返回 %u, GL error 0x%X", tex, create_err);
+        fail_resource(name, nullptr, "快照纹理创建失败", detail);
     }
-
- // ---- ④ 分槽（free-list 优先，否则顺次）----
-    std::uint32_t slot;
-    if (!image_free_.empty()) {
-        slot = image_free_.back();
-        image_free_.pop_back();
-    } else {
-        if (images_.size() >= image_family_capacity) {
-            error_value e;
-            e.cls = error_class::resource_failure;
-            e.where = "图片族容量";
-            e.got = "已满";
-            e.want = "有空闲槽位（卸载或 FreeRes 后再试）";
-            fail_boundary(e);
-        }
-        slot = static_cast<std::uint32_t>(images_.size());
-        images_.emplace_back();
-        images_[slot].gen = 1;
-    }
-    image_slot& s = images_[slot];
- // 【 / 】复用槽位：先清掉上一张图的帧表与锚点。
-    s.frames.clear();
-    s.ax = 0.0f;
-    s.ay = 0.0f;
-    if (s.gen == 0) {
-        s.gen = 1; // 复用槽的代数已在卸载时 +1；新槽从 1 起
-    }
-
- // ---- ⑤ 目标纹理（RGBA8；照片默认 linear —— 陆-④ 的明确例外）----
-    gl_api::gen_textures(1, &s.tex);
-    if (s.tex == 0) {
- // 与文件图片一致：纹理创建失败 ⇒ L3，不留下"名字已登记但没有纹理"的半死资源。
-        unload_image_slot_(slot);
-        error_value e;
-        e.cls = error_class::resource_failure;
-        e.where = "load_image_from_snapshot 的纹理创建";
-        e.got = "glGenTextures 返回 0";
-        e.want = "一个可用的纹理名（显存/驱动正常）";
-        e.sentence = "快照图片纹理创建失败（显卡/驱动无法分配纹理）";
-        fail_boundary(e);
-    }
-    gl_api::bind_texture(GL_TEXTURE_2D, s.tex);
-    gl_api::tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA, px_w, px_h, 0, GL_RGBA,
+    gl_api::bind_texture(GL_TEXTURE_2D, tex);
+    gl_api::tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA8, px_w, px_h, 0, GL_RGBA,
                          GL_UNSIGNED_BYTE, nullptr);
     gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
- // 【WRAP 必须显式 clamp】照片是独立纹理，缺省 REPEAT 会在边缘绕回。
-    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
-                            static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
-    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
-                            static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
+    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gl_api::clamp_to_edge);
+    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gl_api::clamp_to_edge);
+    const auto upload_err = gl_api::get_error();
+    if (upload_err != gl_api::no_error) {
+        gl_api::delete_textures(1, &tex);
+        char detail[64];
+        std::snprintf(detail, sizeof(detail), "glTexImage2D GL error 0x%X", upload_err);
+        fail_resource(name, nullptr, "快照纹理分配失败", detail);
+    }
 
- // ---- ⑥ 临时 FBO + 拷贝（捕获不是渲染 —— 不绑目标"画"，只 blit）----
-    gl_api::uint_t temp_fbo = 0;
     GLint previous_read = 0, previous_draw = 0;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw);
-    gl_api::gen_framebuffers(1, &temp_fbo);
-    gl_api::bind_framebuffer(gl_api::draw_framebuffer, temp_fbo);
-    gl_api::framebuffer_texture_2d(gl_api::draw_framebuffer, gl_api::color_attachment0,
-                                   GL_TEXTURE_2D, s.tex, 0);
-    if (gl_api::check_framebuffer_status(gl_api::draw_framebuffer) !=
-        gl_api::framebuffer_complete) {
-        gl_api::bind_framebuffer(gl_api::draw_framebuffer, previous_draw);
-        gl_api::delete_framebuffers(1, &temp_fbo);
- // 槽位回退走卸载路径（销毁纹理、代数 +1、归还 free-list、移出名字表）
- // —— 不手写第二份清理（两份清理迟早分歧）。
-        unload_image_slot_(slot);
-        fail_internal("捕获照片的临时 FBO 不完整");
-    }
-
- // 【坑 1 · y 翻转必须在 blit 里做】目标 Y 交换（dstY0 = h、dstY1 = 0）：
- // 快照是 framebuffer 空间（原点左下），图片 UV 是左上原点 ⇒
- // 不交换 = 照片上下颠倒。这是本节最重要的一条。
- // 【坑 2 · 原样拷贝】不做混合、不受四个绘制状态影响（捕获不是绘制）。
- // 【关 scissor】blit 受 scissor 影响（同 capture_staged_snapshot 的说明）。
     const GLboolean scissor_was = glIsEnabled(GL_SCISSOR_TEST);
-    glDisable(GL_SCISSOR_TEST);
-    gl_api::bind_framebuffer(gl_api::read_framebuffer, staged_fbo_);
-    gl_api::blit_framebuffer(x0, static_cast<int>(src_y0), x0 + px_w,
-                             static_cast<int>(src_y1), 0, px_h, px_w, 0,
-                             GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gl_api::uint_t temp_fbo = 0;
+    gl_api::gen_framebuffers(1, &temp_fbo);
+    gl_api::enum_t status = 0;
+    if (temp_fbo) {
+        gl_api::bind_framebuffer(gl_api::draw_framebuffer, temp_fbo);
+        gl_api::framebuffer_texture_2d(gl_api::draw_framebuffer, gl_api::color_attachment0,
+                                       GL_TEXTURE_2D, tex, 0);
+        status = gl_api::check_framebuffer_status(gl_api::draw_framebuffer);
+    }
+    if (status == gl_api::framebuffer_complete) {
+        // 快照原点在左下；目标 Y 翻转，且复制不受绘制裁剪影响。
+        glDisable(GL_SCISSOR_TEST);
+        gl_api::bind_framebuffer(gl_api::read_framebuffer, staged_fbo_);
+        gl_api::blit_framebuffer(x0, static_cast<int>(src_y0), x0 + px_w,
+                                 static_cast<int>(src_y1), 0, px_h, px_w, 0,
+                                 GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (scissor_was) glEnable(GL_SCISSOR_TEST);
+    }
     gl_api::bind_framebuffer(gl_api::read_framebuffer, previous_read);
     gl_api::bind_framebuffer(gl_api::draw_framebuffer, previous_draw);
-    if (scissor_was) glEnable(GL_SCISSOR_TEST);
-    gl_api::delete_framebuffers(1, &temp_fbo); // 纹理留着 —— 它才是图片
+    if (temp_fbo) gl_api::delete_framebuffers(1, &temp_fbo);
+    const auto blit_err = gl_api::get_error();
+    if (status != gl_api::framebuffer_complete || blit_err != gl_api::no_error) {
+        gl_api::delete_textures(1, &tex);
+        char detail[80];
+        std::snprintf(detail, sizeof(detail), "FBO status 0x%X, GL error 0x%X", status, blit_err);
+        fail_resource(name, nullptr, "快照 FBO 复制失败", detail);
+    }
 
- // ---- ⑦ 登记成图片资源（name 必需）----
-    s.set_extent(static_cast<std::uint32_t>(px_w), static_cast<std::uint32_t>(px_h));
-    s.name = name;
-    image_by_name_.emplace(name, slot);
-    warn_if_image_gen_too_high_(name, slot);
-    update_image_watermark_();
+    image_slot candidate;
+    candidate.name = name;
+    candidate.tex = tex;
+    candidate.set_extent(static_cast<std::uint32_t>(px_w), static_cast<std::uint32_t>(px_h));
+    const auto handle = publish_image_(slot, std::move(candidate));
     log_load_time_ms(
         "快照图片",
         name,
@@ -3699,8 +3577,7 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
     stat_capture_pixels_ += static_cast<std::uint64_t>(px_w) *
                             static_cast<std::uint64_t>(px_h);
 
-    return (static_cast<std::uint64_t>(s.gen) << 21) |
-           static_cast<std::uint64_t>(slot);
+    return handle;
 #else
     (void)name;
     (void)x;

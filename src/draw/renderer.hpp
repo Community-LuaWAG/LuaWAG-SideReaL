@@ -45,6 +45,7 @@ enum class render_stage : std::uint8_t;
 }
 
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 // 【为什么需要 viewport.hpp】因为它提供 `space::framebuffer_box` 与
@@ -657,11 +658,11 @@ public:
  ///
  /// 【路径由 Lua 给】：引擎不解析路径。
  /// 【编译/链接失败 = L3】与"资源加载失败即 L3"一致（已定）。
-    [[nodiscard]] std::uint32_t load_shader(const std::string& name,
+    [[nodiscard]] std::uint32_t load_shader(std::string_view name,
                                            const char* path);
 
  /// 按名字卸载（句柄立刻失效；本帧已收集的绘制项仍能画完 —— 它们持有 program）。
-    void unload_shader(const std::string& name);
+    void unload_shader(std::string_view name);
 
  // ---------------------------------------------------------------------
  // 光照 API（2026-11-18，Part 6）—— 引擎原语的落地侧
@@ -818,7 +819,7 @@ public:
 
  /// 从快照（上一帧，阶段 10 生成）取一块，做成**图片族的标准图片资源**。
  ///
- /// @param name 图片名（**必需**，落进图片族 ⇒ 覆盖=卸载+加载、
+ /// @param name 图片名（**必需**，落进图片族 ⇒ 覆盖成功后同槽换代、
  /// 可单张 Unload、可 FreeRes 整族清；匿名句柄与既有决定矛盾）
  /// @param x, y 矩形**中心**（逻辑坐标；与图片中心锚点同一惯例）
  /// @param w, h 矩形尺寸（逻辑单位；换算到快照像素，超界 ⇒ 报错不裁剪）
@@ -1571,7 +1572,7 @@ private:
  // 【句柄】= (代数 << 21) | 槽位（低 21 位槽位 / 高 43 位代数，
  // 全值 < 2^53 ⇒ Lua double 精确表示 —— 与对象/资源句柄同形）。
  // 【失效】唯一规则：代数不匹配 ⇒ 无效；卸载 = gen + 1。
- // 【覆盖】同族同名 ⇒ 卸载 + 加载（旧句柄自动失效），不报错。
+ // 【覆盖】同族同名 ⇒ 候选成功后同槽换代，失败保留原绑定。
  // 【默认过滤】照片 = linear（与全局默认 nearest 不同的**明确例外**，
  // 快照捕获的过滤规则）。
  // -------------------------------------------------------------------------
@@ -1831,9 +1832,12 @@ private:
  /// 按带的范围，把本带对象（draw_items_ 里 layer 落入范围内的）画进掩码。
     void render_band_mask_(std::int64_t from, std::int64_t to);
 
- /// 图片族的内部卸载（供覆盖与显式 Unload 共用）：代数 +1、移出名字表、
+ /// 图片族的显式卸载：代数 +1、移出名字表、
  /// **纹理名推进挂起队列**（帧末才真删，见 `pending_destroy_tex_`）。
     void unload_image_slot_(std::uint32_t slot);
+    void retire_image_(const image_slot& image);
+    std::uint32_t image_load_slot_(const char* name, const char* path) const;
+    std::uint64_t publish_image_(std::uint32_t slot, image_slot&& candidate);
 
  /// 图片代数到 `image_gen_container_limit` 时记一条 L2：
  /// 句柄已超出 container.img（u32），容器将无法引用；draw_image 不受影响。
@@ -1890,11 +1894,13 @@ private:
                                       double& pixel_w, double& pixel_h) const;
     [[nodiscard]] bool upload_image_array_layer_(
         std::uint32_t width, std::uint32_t height, int row_pixels,
-        const void* pixels, gl_api::uint_t& texture, int& layer);
+        const void* pixels, std::uint32_t replacing, gl_api::uint_t& texture, int& layer);
     [[nodiscard]] bool create_image_array_texture_(
         std::uint32_t width, std::uint32_t height, std::uint32_t layers,
         gl_api::uint_t& texture);
-    [[nodiscard]] bool grow_image_array_page_(std::size_t page_index);
+    using array_moves = std::vector<std::pair<std::size_t, std::uint32_t>>;
+    [[nodiscard]] bool grow_image_array_page_(std::size_t page_index, std::uint32_t replacing,
+                                             array_moves& moved);
 
  /// 给错误信息用的图片描述：`handle=... 图名=...`（的诊断要求带图名）。
  /// 句柄已失效 / 名字已摘除时，图名部分会明确说"不可用"。
@@ -1983,7 +1989,8 @@ private:
     static constexpr std::size_t retired_shader_cap = 128;
     bool retired_shader_warned_ = false;
     bool shader_watermark_hit_ = false;
-    bool shader_load_in_progress_ = false;
+    void check_shader_retirement_(std::string_view name, const char* path) const;
+    void retire_shader_(custom_shader& shader);
 
  /// 取句柄对应的**活动**着色器（越界/代数不匹配/已释放 ⇒ nullptr）。
     [[nodiscard]] const custom_shader* find_shader_(std::uint32_t handle) const noexcept;

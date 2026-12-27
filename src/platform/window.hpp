@@ -443,6 +443,12 @@ public:
  /// 【生命周期】window 必须比 sink 活得久；销毁前必须传 nullptr。
     void set_input_sink(input_sink* sink) noexcept;
 
+    bool start_text_input();
+    bool stop_text_input();
+    [[nodiscard]] bool text_input_active() const;
+    // 窗口坐标，cursor 是相对输入框左边的水平偏移。
+    bool set_text_input_area(int x, int y, int w, int h, int cursor);
+
  // -------------------------------------------------------------------------
  // 两个查询
  // -------------------------------------------------------------------------

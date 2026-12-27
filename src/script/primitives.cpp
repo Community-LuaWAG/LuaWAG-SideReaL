@@ -2914,13 +2914,13 @@ const char* required_string(lua_State* L, int idx, const char* what,
 ///
 /// 【片元来自文件，顶点着色器由引擎内嵌】（2026-10-19 已定）
 /// 【路径由脚本给】：引擎不解析路径。
-/// 【失败 = L3】编译/链接/读不到/槽满 ⇒ 终止（与图片一致）。
+/// 【失败 = L3】pcall 可捕获，原有同名着色器继续有效。
 /// 【返回 0】只可能来自"未接 SDL"的构建；正常构建不会用 0 表示失败。
 int l_draw_load_shader(lua_State* L) {
     auto& eng = engine_of(L);
     const char* name = required_string(L, 1, "name", "draw.load_shader");
     const char* path = required_string(L, 2, "path", "draw.load_shader");
-    const std::uint32_t h = eng.renderer().load_shader(std::string(name), path);
+    const std::uint32_t h = eng.renderer().load_shader(name, path);
     lua_pushnumber(L, static_cast<lua_Number>(h));
     return 1;
 }
@@ -2929,7 +2929,7 @@ int l_draw_load_shader(lua_State* L) {
 int l_draw_unload_shader(lua_State* L) {
     auto& eng = engine_of(L);
     const char* name = required_string(L, 1, "name", "draw.unload_shader");
-    eng.renderer().unload_shader(std::string(name));
+    eng.renderer().unload_shader(name);
     return 0;
 }
 
@@ -5071,6 +5071,79 @@ void check_input_gamepad_axis(lua_Integer v) {
 
 } // namespace
 
+int l_input_start_text_input(lua_State* L) {
+    luaL_argcheck(L, lua_gettop(L) == 0, 1, "expected no arguments");
+    if (!engine_of(L).window().start_text_input()) {
+        return luaL_error(L, "启动文本输入失败");
+    }
+    return 0;
+}
+
+int l_input_stop_text_input(lua_State* L) {
+    luaL_argcheck(L, lua_gettop(L) == 0, 1, "expected no arguments");
+    auto& eng = engine_of(L);
+    if (!eng.window().stop_text_input()) {
+        return luaL_error(L, "停止文本输入失败");
+    }
+    eng.input_system().cancel_text_editing();
+    return 0;
+}
+
+int l_input_is_text_input_active(lua_State* L) {
+    luaL_argcheck(L, lua_gettop(L) == 0, 1, "expected no arguments");
+    lua_pushboolean(L, engine_of(L).window().text_input_active());
+    return 1;
+}
+
+int l_input_set_text_input_area(lua_State* L) {
+    const int count = lua_gettop(L);
+    if (count < 4 || count > 5) {
+        return luaL_error(L, "expected x, y, w, h [, cursor]");
+    }
+    double args[5]{};
+    for (int i = 1; i <= count; ++i) {
+        luaL_checktype(L, i, LUA_TNUMBER);
+        args[i - 1] = checked_double(L, i, "set_text_input_area");
+    }
+    const auto& [x, y, w, h, cursor] = args;
+    luaL_argcheck(L, w >= 0, 3, "width must be non-negative");
+    luaL_argcheck(L, h >= 0, 4, "height must be non-negative");
+    luaL_argcheck(L, cursor >= 0, 5, "cursor must be non-negative");
+
+    auto& eng = engine_of(L);
+    const double rw = eng.render_width();
+    const double rh = eng.render_height();
+    // GameInit 也可定位候选窗，此时第一帧尚未重算视口。
+    auto vp = eng.viewport();
+    vp.recompute({0, 0, rw, rh});
+    const auto& t = vp.get_transform();
+    const auto area = t.apply_to_rect({x, y, w, h});
+    const auto g = eng.window().get_frame_geometry();
+    if (g.pixel.w <= 0 || g.pixel.h <= 0) {
+        return luaL_error(L, "文本输入区域缺少有效的窗口尺寸");
+    }
+    const auto box = space::fit_into(rw, rh, g.pixel.w, g.pixel.h, eng.present_mode() == 1);
+    const auto coord = [L](double value, int arg) {
+        const double n = std::round(value);
+        luaL_argcheck(L, n >= INT_MIN && n <= INT_MAX, arg, "window coordinate out of range");
+        return static_cast<int>(n);
+    };
+    const double sx = g.window.w / g.pixel.w;
+    const double sy = g.window.h / g.pixel.h;
+    const int left = coord((box.x + area.l * box.w / rw) * sx, 1);
+    const int top = coord((box.y + area.b * box.h / rh) * sy, 2);
+    const int width = coord(area.w * box.w / rw * sx, 3);
+    const int height = coord(area.h * box.h / rh * sy, 4);
+    const int offset = coord(cursor * t.m00 * box.w / rw * sx, 5);
+    luaL_argcheck(L, left <= INT_MAX - width, 3, "right edge out of range");
+    luaL_argcheck(L, top <= INT_MAX - height, 4, "bottom edge out of range");
+    luaL_argcheck(L, left <= INT_MAX - offset, 5, "cursor out of range");
+    if (!eng.window().set_text_input_area(left, top, width, height, offset)) {
+        return luaL_error(L, "设置文本输入区域失败");
+    }
+    return 0;
+}
+
 int l_input_down(lua_State* L) {
     auto& eng = engine_of(L);
     const lua_Integer raw = luaL_checkinteger(L, 1);
@@ -6164,7 +6237,11 @@ return {bind=bind, write_batch=write_batch, new_pool=new_pool,
     (lua_pushcclosure(L, (&l_font_unload), 0), lua_setfield(L, -2, "unload"));
     lua_setfield(L, -2, "font");
 
-    lua_createtable(L, 0, 14);
+    lua_createtable(L, 0, 18);
+    WAG_SET_FN_AS(L, input_start_text_input, "start_text_input");
+    WAG_SET_FN_AS(L, input_stop_text_input, "stop_text_input");
+    WAG_SET_FN_AS(L, input_is_text_input_active, "is_text_input_active");
+    WAG_SET_FN_AS(L, input_set_text_input_area, "set_text_input_area");
     (lua_pushcclosure(L, (&l_input_down), 0), lua_setfield(L, -2, "down"));
     (lua_pushcclosure(L, (&l_input_press), 0), lua_setfield(L, -2, "press"));
     (lua_pushcclosure(L, (&l_input_release), 0), lua_setfield(L, -2, "release"));

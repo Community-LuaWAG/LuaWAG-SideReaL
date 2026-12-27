@@ -3,12 +3,12 @@
 // =============================================================================
 // platform/input_event.hpp
 //
-// 输入事件的**窄 POD**：平台层把它产生出来，输入层（src/input）消费它。
+// 输入事件的值类型：平台层把它产生出来，输入层（src/input）消费它。
 //
-// 【为什么 POD 在 platform，而不在 input】
+// 【为什么事件在 platform，而不在 input】
 // 事件由平台产生 ⇒ 事件词汇归**生产者**。
 // 于是依赖方向是：
-// platform（定义 POD + sink）
+// platform（定义事件 + sink）
 // ↑
 // input（实现 sink、解释事件）
 // 而 window 只认 `input_sink`，**不认识 input 模块** ——
@@ -24,13 +24,11 @@
 // =============================================================================
 
 #include <cstdint>
+#include <string>
 
 namespace wag::platform {
 
 /// 事件种类。
-///
-/// 【为什么只有这五种】本期输入只做键盘/鼠标；
-/// 文本、手柄、触摸**不在本期**（见I12）。
 /// 将来加类型时，input 的 switch 会得到一条编译期提醒（无 default 时）。
 enum class input_event_type : std::uint8_t {
     key_down,
@@ -49,6 +47,9 @@ enum class input_event_type : std::uint8_t {
 
  /// 内部事件：失焦时清手柄状态；不进 on_event。
     gamepad_focus_lost,
+
+    text_input,
+    text_editing,
 };
 
 /// gamepad slot 数量（V1 固定 8；G2）。
@@ -121,6 +122,11 @@ struct input_event {
  /// 输入层不应该知道 SDL 的枚举，只该看到稳定的引擎约定。
     float wheel_x = 0.0f;
     float wheel_y = 0.0f;
+
+    // SDL 的文本指针只在取事件期间有效。非文本事件保持空串。
+    std::string text;
+    std::int32_t start = 0;   // 预编辑选区，未指定时 SDL 传 -1
+    std::int32_t length = 0;
 };
 
 /// 输入事件的接收者（由 input 模块实现）。

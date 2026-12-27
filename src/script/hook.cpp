@@ -100,6 +100,10 @@ namespace {
 /// 事件种类的协议名（**这些字符串是协议**，脚本按它们分支）。
 const char* input_event_kind(platform::input_event_type t) noexcept {
     switch (t) {
+    case platform::input_event_type::text_input:
+        return "text_input";
+    case platform::input_event_type::text_editing:
+        return "text_editing";
     case platform::input_event_type::key_down:
         return "key_down";
     case platform::input_event_type::key_up:
@@ -137,6 +141,17 @@ void push_one_input_event(lua_State* L, const platform::input_event& ev) {
     lua_setfield(L, -2, "kind");
 
     switch (ev.type) {
+    case platform::input_event_type::text_editing:
+        lua_pushinteger(L, ev.start);
+        lua_setfield(L, -2, "start");
+        lua_pushinteger(L, ev.length);
+        lua_setfield(L, -2, "length");
+        [[fallthrough]];
+    case platform::input_event_type::text_input:
+        lua_pushlstring(L, ev.text.data(), ev.text.size());
+        lua_setfield(L, -2, "text");
+        break;
+
     case platform::input_event_type::key_down:
     case platform::input_event_type::key_up:
         lua_pushinteger(L, static_cast<lua_Integer>(ev.scancode));

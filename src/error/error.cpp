@@ -133,6 +133,12 @@ namespace {
 
 /// 主句：优先用调用方给的完整句子，否则由 where + 通用后缀拼出。
 std::string subject_of(const error_value& e) {
+    if (!e.resource_name.empty() || !e.resource_path.empty()) {
+        std::string subject(e.sentence.empty() ? e.where : e.sentence);
+        subject.append(" | name=").append(e.resource_name);
+        if (!e.resource_path.empty()) subject.append(" | path=").append(e.resource_path);
+        return subject;
+    }
     if (!e.sentence.empty()) {
         return std::string(e.sentence);
     }
@@ -186,6 +192,7 @@ struct pending_raise {
     std::string got;
     std::string want;
     std::string sentence;
+    std::string message;
     std::string file;
     int line = 0;
     /// 文件在安装根之外（只留 basename）⇒ errors.jsonl 里加 "external":true
@@ -338,7 +345,7 @@ void fail_boundary(const error_value& e) {
 
     // 【锚点与输出】错误文本由 subject/detail 拼出——与 fail_api_misuse 共用同一份
     //   拼装（见本文件上面那段的说明）。
-    std::string text = log::format(subject_of(e), detail_of(e));
+    g_pending.message = format_error(e);
 
     // ---- E8：有落点就交还，没有才终止 ----
     //
@@ -348,13 +355,12 @@ void fail_boundary(const error_value& e) {
     //
     //  【长跳转的真实代价（必须记在明处）】`lua_error` 是 longjmp，
     //    **不执行 C++ 析构**。所以本函数与它的调用点都遵守一条纪律：
-    //    **抛错点不持有需要析构的对象**（本函数只持有一个 text，而它在
-    //    raiser 里被复制进 Lua 栈之后才跳，见 script 层的实现）。
+    //    拼好的消息由 pending 持有，跳转后仍能释放。
     if (g_raiser != nullptr && g_hand_back_depth > 0) {
         // 【E11 ③b】先把内容**复制**到 pending（longjmp 之后原缓冲就没了），
         //   再由 script 层在抛之前补上 file:line，最后由捕获点落盘。
         stash_raise(e);
-        g_raiser(text); // 有落点：longjmp，永不返回
+        g_raiser(g_pending.message); // 有落点：longjmp，永不返回
         // 走到这里说明 raiser 违约（说好有落点却没抛）⇒ 落到终止，不放它过去。
     }
 
@@ -366,7 +372,7 @@ void fail_boundary(const error_value& e) {
     // 没有落点（启动/关闭/宿主路径）⇒ L4：**遗言**，先落盘再终止
     log::flush(); // ① 文本日志先落盘
     write_record_of(log::severity::terminate, e); // ② 写 errors.jsonl 的 terminate 行
-    log::terminate("error", text); // ③（弹窗在 log 内部，opt-in）→ ④ abort
+    log::terminate("error", g_pending.message); // ③（弹窗在 log 内部，opt-in）→ ④ abort
 }
 
 void fail_host(const error_value& e) {

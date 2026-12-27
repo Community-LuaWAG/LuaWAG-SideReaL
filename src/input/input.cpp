@@ -114,6 +114,13 @@ void input::feed(const platform::input_event& ev) {
     }
 
     switch (ev.type) {
+    case platform::input_event_type::text_input:
+        composing_ = false;
+        break;
+    case platform::input_event_type::text_editing:
+        composing_ = !ev.text.empty();
+        break;
+
     case platform::input_event_type::gamepad_focus_lost:
         clear_gamepads();
         break;
@@ -321,8 +328,8 @@ void input::sample(const space::transform& t,
 
     // ---- ⑦ 换出本帧事件批次（2026-11-16）----
     //   与上面几步**同一个时刻**冻结 ⇒ `on_event` 拿到的就是"本帧这一批"。
-    //   用 move 而不是 swap：swap 之后 pending 里会留着上一批，还得再清一次。
-    frame_events_ = std::move(pending_events_);
+    //   复用两批的容量，键鼠事件不为文本分配内存。
+    frame_events_.swap(pending_events_);
     pending_events_.clear();
 
     // ---- ⑧ 把鼠标事件的坐标换成**逻辑坐标**（与 mouse_dip 同一套逆变换）----
@@ -361,7 +368,17 @@ void input::clear_gamepads() noexcept {
     }
 }
 
+void input::cancel_text_editing() {
+    if (composing_) {
+        // 已冻结的批次还要给后续钩子；取消随下一批交付。
+        platform::input_event end{};
+        end.type = platform::input_event_type::text_editing;
+        feed(end);
+    }
+}
+
 void input::prepare_reload() noexcept {
+    composing_ = false;
     // 清掉所有“旧 Lua 可能已见过的瞬间状态”。
     //   down_live / down_frame / axis_live / axis_frame / 鼠标位置保留。
     press_acc_.reset();

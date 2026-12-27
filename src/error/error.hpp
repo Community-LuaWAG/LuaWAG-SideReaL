@@ -153,6 +153,8 @@ struct error_value {
     /// 当调用点只有一句话时的整句文本。
     /// 若 where/got/want 为空，则规范文本就是它。
     std::string_view sentence;
+    std::string_view resource_name{};
+    std::string_view resource_path{};
 };
 
 /// 错误现场（v3 §17）。由 script 层在错误点捕获，error 层只负责落盘。

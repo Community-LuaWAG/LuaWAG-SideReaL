@@ -28,6 +28,8 @@
 
 #pragma once
 
+#include "error/error.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -190,6 +192,22 @@ public:
  /// @param ref Lua registry 引用（由 primitives 在声明时建立）
     bool call_collision(int ref, const std::uint64_t* flat, std::size_t n,
                         std::string* error);
+
+    class collision_batch_scope {
+    public:
+        explicit collision_batch_scope(state& sc);
+        ~collision_batch_scope();
+        bool call(int ref, const std::uint64_t* flat, std::size_t n, std::string* error);
+
+    private:
+        lua_State* L_;
+        int base_ = 0;
+        int trace_index_ = 0;
+        int fn_index_ = 0;
+        int cached_ref_ = -1;
+        bool reset_trace_ = false;
+        wag::hand_back_scope hand_back_;
+    };
 
  /// 释放一个 registry 引用（碰撞请求执行/丢弃后必须调用）。
     void unref(int ref) noexcept;

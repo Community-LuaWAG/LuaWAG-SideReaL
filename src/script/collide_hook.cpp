@@ -34,18 +34,12 @@ void collect(void* user, container::handle a, container::handle b) {
     v->push_back(b);
 }
 
-} // namespace
-
-void run_collisions(engine& eng) {
-    auto& st = eng.collision_stats_ref();
-    st = collision_stats{};
-
+void dispatch_collisions(engine& eng, collision_stats& st) {
     auto& reqs = eng.collision_requests();
-    if (reqs.empty()) {
-        return;
-    }
-
-    const auto t0 = std::chrono::steady_clock::now();
+    struct cleanup {
+        engine& eng;
+        ~cleanup() { drop_collisions(eng); }
+    } guard{eng};
 
     auto& world = eng.collision_world_ref();
     const auto request_count = reqs.size();
@@ -62,14 +56,23 @@ void run_collisions(engine& eng) {
             world.rebuild();
             world.hint_check_one_queries(one_count);
         } else {
-            world.rebuild_for_check_one(one_count);
+            const auto common_group = reqs.front().group_b;
+            if (std::all_of(reqs.begin(), reqs.end(), [common_group](const auto& r) {
+                    return r.group_b == common_group;
+                })) {
+                world.prepare_check_one_batch(common_group, one_count);
+            } else {
+                world.rebuild_for_check_one(one_count);
+            }
         }
     }
     st.items = world.item_count();
     st.requests = request_count;
 
     // 每个请求先收完结果再回调。回调可以销毁对象，其他请求会跳过已失效的候选。
-    auto& sc = eng.script();
+    eng.collision_dispatching() = true;
+    state::collision_batch_scope batch(eng.script());
+    std::string err;
     for (std::size_t i = 0; i < request_count; ++i) {
         // Lua can append to reqs during a callback, invalidating vector references.
         const auto r = reqs[i];
@@ -83,40 +86,36 @@ void run_collisions(engine& eng) {
             st.candidates += world.item_count();
         }
 
-        std::string err;
-        const bool ok =
-            sc.call_collision(r.callback_ref, hits.data(), hits.size(), &err);
-        sc.unref(r.callback_ref);
-        reqs[i].callback_ref = -1;
-        if (!ok) {
+        if (!batch.call(r.callback_ref, hits.data(), hits.size(), &err)) {
             wag::fail_script("collide 回调报错：" + err);
         }
 
         st.hits += hits.size() / 2;
     }
     if (reqs.size() > request_count) {
-        // Requests belong to the logic phase. Release any appended registry refs
-        // without extending the batch whose broadphase was already built.
-        for (std::size_t i = request_count; i < reqs.size(); ++i) {
-            sc.unref(reqs[i].callback_ref);
-        }
         wag::fail_script("碰撞回调内追加的碰撞请求已丢弃；请在逻辑阶段登记");
     }
-    reqs.clear();
+}
 
+} // namespace
+
+void run_collisions(engine& eng) {
+    auto& st = eng.collision_stats_ref();
+    st = collision_stats{};
+    if (eng.collision_requests().empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    dispatch_collisions(eng, st);
     const auto t1 = std::chrono::steady_clock::now();
     st.last_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
 void drop_collisions(engine& eng) {
     auto& reqs = eng.collision_requests();
-    if (reqs.empty()) {
-        return;
-    }
+    eng.collision_one_bloom() = 0;
+    eng.collision_dispatching() = false;
     auto& sc = eng.script();
-    for (auto& r : reqs) {
-        sc.unref(r.callback_ref);
-        r.callback_ref = -1;
+    for (const auto& r : reqs) {
+        if (r.owns_callback_ref) sc.unref(r.callback_ref);
     }
     reqs.clear();
 }

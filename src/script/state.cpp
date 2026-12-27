@@ -33,6 +33,7 @@
 // =============================================================================
 
 #include "script/state.hpp"
+#include "script/f32_pool.hpp"
 
 #include "error/error.hpp"
 #include "log/log.hpp"
@@ -301,6 +302,7 @@ bool state::create() {    if (L_ != nullptr) {
         log::warn("script", "lua_State 建立失败（内存不足）");
         return false;
     }
+    f32_pool::retain();
 
  // ---- E8：把"交还通道"接上 ----
  // 【为什么在这里】此刻 lua_State 刚建立、还没有任何脚本跑过；
@@ -419,6 +421,7 @@ void state::destroy() {
  // lua_close 会触发所有未回收 userdata 的 __gc，所以它必须在引擎资源仍然
  // 存在的时候调用（或在此之前先跑一次显式 GC，见关闭序列第 3 步）。
     lua_close(L_);
+    f32_pool::release();
     batch_buffer_.reset();
     objects_ = {};
 #endif
@@ -467,6 +470,72 @@ bool state::call_dispatcher(const char* kind, std::uint64_t handle,
 #endif
 }
 
+#if defined(WAG_HAVE_LUAJIT)
+static void begin_collision_trace() {
+    begin_trace("script.collision_error", "on_collision", "collision");
+}
+
+static bool invoke_collision(lua_State* L, int trace_index, const std::uint64_t* flat,
+                             std::size_t n, std::string* error) {
+#if defined(LUA_CONTAINER)
+    lua_pushu53array(L, flat, static_cast<int>(n));
+#else
+    lua_createtable(L, static_cast<int>(n), 0);
+    for (std::size_t i = 0; i < n; ++i) {
+        lua_pushinteger(L, static_cast<lua_Integer>(flat[i]));
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+#endif
+    if (lua_pcall(L, 1, 0, trace_index) == 0) return true;
+    if (error) {
+        const char* msg = lua_tostring(L, -1);
+        *error = msg ? msg : "碰撞回调失败";
+    }
+    lua_pop(L, 1);
+    return false;
+}
+#endif
+
+state::collision_batch_scope::collision_batch_scope(state& sc) : L_(sc.L_) {
+#if defined(WAG_HAVE_LUAJIT)
+    base_ = lua_gettop(L_);
+    lua_rawgeti(L_, LUA_REGISTRYINDEX, sc.traceback_ref_);
+    trace_index_ = base_ + 1;
+    fn_index_ = trace_index_ + 1;
+    begin_collision_trace();
+#endif
+}
+
+state::collision_batch_scope::~collision_batch_scope() {
+#if defined(WAG_HAVE_LUAJIT)
+    end_trace();
+    lua_settop(L_, base_);
+#endif
+}
+
+bool state::collision_batch_scope::call(int ref, const std::uint64_t* flat,
+                                        std::size_t n, std::string* error) {
+#if defined(WAG_HAVE_LUAJIT)
+    // fail_script 先消费上一条 traceback，下一次派发才可清空现场。
+    if (reset_trace_) begin_collision_trace();
+    if (ref != cached_ref_) {
+        lua_settop(L_, trace_index_);
+        lua_rawgeti(L_, LUA_REGISTRYINDEX, ref);
+        cached_ref_ = ref;
+    }
+    lua_pushvalue(L_, fn_index_);
+    reset_trace_ = !invoke_collision(L_, trace_index_, flat, n, error);
+    if (reset_trace_) wag::flush_pending_raise();
+    return !reset_trace_;
+#else
+    (void)ref;
+    (void)flat;
+    (void)n;
+    if (error) *error = "未启用 LuaJIT";
+    return false;
+#endif
+}
+
 bool state::call_collision(int ref, const std::uint64_t* flat, std::size_t n,
                            std::string* error) {
 #if defined(WAG_HAVE_LUAJIT)
@@ -478,32 +547,13 @@ bool state::call_collision(int ref, const std::uint64_t* flat, std::size_t n,
     }
     const int base = lua_gettop(L_);
     lua_rawgeti(L_, LUA_REGISTRYINDEX, traceback_ref_);
-    const int trace_index = lua_gettop(L_);
     lua_rawgeti(L_, LUA_REGISTRYINDEX, ref);
-#if defined(LUA_CONTAINER)
-    lua_pushu53array(L_, flat, static_cast<int>(n));
-#else
-    lua_createtable(L_, static_cast<int>(n), 0);
-    for (std::size_t i = 0; i < n; ++i) {
-        lua_pushinteger(L_, static_cast<lua_Integer>(flat[i]));
-        lua_rawseti(L_, -2, static_cast<int>(i + 1));
-    }
-#endif
- // 【E8 记账】碰撞回调里也可能触到边界错误
     wag::hand_back_scope hand_back;
-    begin_trace("script.collision_error", "on_collision", "collision");
-    const int rc = lua_pcall(L_, 1, 0, trace_index);
-    if (rc != 0) {
-        const char* msg = lua_tostring(L_, -1);
-        if (error != nullptr) {
-            *error = (msg != nullptr) ? msg : "碰撞回调失败";
-        }
-        lua_settop(L_, base);
-        return false;
-    }
-    end_trace();
+    begin_collision_trace();
+    const bool ok = invoke_collision(L_, base + 1, flat, n, error);
+    if (ok) end_trace();
     lua_settop(L_, base);
-    return true;
+    return ok;
 #else
     (void)ref;
     (void)flat;

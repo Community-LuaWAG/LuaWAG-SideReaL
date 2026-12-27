@@ -119,7 +119,8 @@ void renderer::draw_instances(std::uint64_t image, std::int64_t layer, double z,
 bool renderer::submit_instances(std::uint64_t image, std::int64_t layer, double z,
                               float width, float height, const float* xy,
                               std::size_t count, std::uint64_t batch_id, std::uint64_t uv_epoch,
-                              const float* regions, std::size_t first, bool fast_only) {
+                              const float* regions, std::size_t first, bool fast_only,
+                              const position_bank* bank) {
     if (fast_only && state_.shader_set && state_.shader) return false;
     reject_shader_state_("draw_instances");
     const auto invalid = [](std::string_view where, std::string_view got,
@@ -164,9 +165,12 @@ bool renderer::submit_instances(std::uint64_t image, std::int64_t layer, double 
     const double min_y = -limit - std::min(top, bottom);
     const double max_y = limit - std::max(top, bottom);
     // 逐项路径也先校验完整区间，末项无效不会留下已入队的前缀。
-    std::size_t checked = 0;
+    const bool covered = bank && bank->bounds_valid &&
+        bank->bounds.min_x >= min_x && bank->bounds.max_x <= max_x &&
+        bank->bounds.min_y >= min_y && bank->bounds.max_y <= max_y;
+    std::size_t checked = covered ? count : 0;
 #if defined(WAG_BOUNDS_AVX2)
-    if (count >= 8 && __builtin_cpu_supports("avx2"))
+    if (!covered && count >= 8 && __builtin_cpu_supports("avx2"))
         checked = valid_pairs(xy, count, min_x, max_x, min_y, max_y);
 #endif
     for (std::size_t i = checked; i < count; ++i) {
@@ -249,7 +253,7 @@ bool renderer::submit_instances(std::uint64_t image, std::int64_t layer, double 
         entry->used = true;
         batch.region_buffer = entry->vbo;
     }
-    batch.stream_begin = instance_stream_.size();
+    batch.stream_begin = instance_floats_;
     batch.count = static_cast<gl_api::int_t>(count);
     batch.uv_end[0] = static_cast<float>(tw) * static_cast<float>(1.0 / tw);
     batch.uv_end[1] = static_cast<float>(th) * static_cast<float>(1.0 / th);
@@ -261,8 +265,9 @@ bool renderer::submit_instances(std::uint64_t image, std::int64_t layer, double 
         invalid("draw_instances 的位置区间", "段内累计字节数过大", "可寻址的实例缓冲范围");
     }
     if (batch.pixel_bounds) {
-        instance_stream_.resize(batch.stream_begin + components * count);
-        float* out = instance_stream_.data() + batch.stream_begin;
+        const auto start = instance_stream_.size();
+        instance_stream_.resize(start + components * count);
+        float* out = instance_stream_.data() + start;
         for (std::size_t i = 0; i < count; ++i) {
             const auto bounds = instance_pixel_bounds(t, xy[2 * i], xy[2 * i + 1],
                                                       left, top, width, height);
@@ -273,7 +278,8 @@ bool renderer::submit_instances(std::uint64_t image, std::int64_t layer, double 
                       static_cast<float>(right), static_cast<float>(bottom)};
         batch.world_to_pixel = {static_cast<float>(t.m00), 0, 0, 0, static_cast<float>(t.m11), 0,
                                 static_cast<float>(t.m02), static_cast<float>(t.m12), 1};
-        instance_stream_.insert(instance_stream_.end(), xy, xy + 2 * count);
+        if (bank) batch.positions = std::shared_ptr<const float[]>(bank->xy, xy);
+        else instance_stream_.insert(instance_stream_.end(), xy, xy + 2 * count);
     }
     draw_item item;
     item.stage = collect_stage_;
@@ -283,7 +289,8 @@ bool renderer::submit_instances(std::uint64_t image, std::int64_t layer, double 
     item.tex = tex;
     item.blend = state_.blend_set ? state_.blend : blend_state::normal;
     item.vertex_begin = instance_batches_.size();
-    instance_batches_.push_back(batch);
+    instance_batches_.push_back(std::move(batch));
+    instance_floats_ += components * count;
     append_draw_item_(item);
     stat_primitives_ += count;
 #else
@@ -394,19 +401,38 @@ vec2 instance_uv(vec2 corner) {
 }
 
 void renderer::upload_instance_positions_() {
-    if (instance_stream_.empty()) return;
-    const auto bytes = static_cast<gl_api::sizeiptr_t>(instance_stream_.size() * sizeof(float));
+    if (instance_batches_.empty()) return;
+    const auto bytes = static_cast<gl_api::sizeiptr_t>(instance_floats_ * sizeof(float));
     gl_api::bind_buffer(gl_api::array_buffer, instance_xy_vbo_);
-    if (bytes > instance_buffer_bytes_) {
-        gl_api::buffer_data(gl_api::array_buffer, bytes, instance_stream_.data(), gl_api::stream_draw);
+    const bool grow = bytes > instance_buffer_bytes_;
+    auto& first = instance_batches_.front();
+    const bool contiguous = instance_stream_.size() == instance_floats_ || instance_batches_.size() == 1;
+    const float* data = first.positions ? first.positions.get() : instance_stream_.data();
+    if (grow) {
+        gl_api::buffer_data(gl_api::array_buffer, bytes, contiguous ? data : nullptr, gl_api::stream_draw);
         const auto err = gl_api::get_error();
         if (err != gl_api::no_error) {
             fail_internal("位置实例缓冲分配失败，bytes=" + std::to_string(bytes) +
                           " GL error=" + std::to_string(err));
         }
         instance_buffer_bytes_ = bytes;
-    } else {
-        gl_api::buffer_sub_data(gl_api::array_buffer, 0, bytes, instance_stream_.data());
+    }
+    if (contiguous) {
+        if (!grow) gl_api::buffer_sub_data(gl_api::array_buffer, 0, bytes, data);
+        first.positions.reset();
+        return;
+    }
+    std::size_t staged = 0;
+    for (auto& batch : instance_batches_) {
+        const std::size_t size = std::size_t(batch.count) * (batch.pixel_bounds ? 4 : 2);
+        const float* src = batch.positions.get();
+        if (!src) {
+            src = instance_stream_.data() + staged;
+            staged += size;
+        }
+        gl_api::buffer_sub_data(gl_api::array_buffer, batch.stream_begin * sizeof(float),
+                                size * sizeof(float), src);
+        batch.positions.reset();
     }
 }
 

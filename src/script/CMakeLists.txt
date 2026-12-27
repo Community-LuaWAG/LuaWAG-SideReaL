@@ -33,6 +33,10 @@ add_library(wag_script STATIC
     reload_preflight.hpp
     u32.cpp
     u32.hpp
+    f32.cpp
+    f32.hpp
+    f32_pool.cpp
+    f32_pool.hpp
     primitives.cpp)
 
 target_include_directories(wag_script PUBLIC ${CMAKE_SOURCE_DIR}/src)
@@ -63,18 +67,23 @@ target_link_libraries(wag_script
 # LuaJIT 只被本模块用。依赖打开时 wag_luajit 才存在（见 cmake/deps.cmake）。
 if(TARGET wag_luajit)
     target_link_libraries(wag_script PRIVATE wag_luajit)
+    if(WIN32)
+        target_link_libraries(wag_script PRIVATE synchronization)
+    endif()
     set(dynasm_dir "${WAG_LUAJIT_PREFIX}/share/dynasm")
     if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$"
             AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND EXISTS "${dynasm_dir}/dasm_x64.lua")
-        add_custom_command(OUTPUT u32_avx2.hpp
-            COMMAND "${WAG_LUAJIT_PREFIX}/bin/luajit.exe" "${dynasm_dir}/dynasm.lua"
-                -o "${CMAKE_CURRENT_BINARY_DIR}/u32_avx2.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/u32_avx2.dasc"
-            DEPENDS u32_avx2.dasc "${dynasm_dir}/dynasm.lua" "${dynasm_dir}/dasm_x86.lua"
-            VERBATIM)
-        target_sources(wag_script PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/u32_avx2.hpp")
+        foreach(module IN ITEMS u32 f32)
+            add_custom_command(OUTPUT ${module}_avx2.hpp
+                COMMAND "${WAG_LUAJIT_PREFIX}/bin/luajit.exe" "${dynasm_dir}/dynasm.lua"
+                    -o "${CMAKE_CURRENT_BINARY_DIR}/${module}_avx2.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/${module}_avx2.dasc"
+                DEPENDS ${module}_avx2.dasc "${dynasm_dir}/dynasm.lua" "${dynasm_dir}/dasm_x86.lua"
+                VERBATIM)
+            target_sources(wag_script PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${module}_avx2.hpp")
+        endforeach()
         target_include_directories(wag_script PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         target_include_directories(wag_script SYSTEM PRIVATE "${dynasm_dir}")
-        target_compile_definitions(wag_script PRIVATE WAG_U32_DYNASM=1)
+        target_compile_definitions(wag_script PRIVATE WAG_U32_DYNASM=1 WAG_F32_DYNASM=1)
     endif()
 endif()
 

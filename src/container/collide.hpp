@@ -33,6 +33,7 @@ public:
     void rebuild();
     /// 仅当本帧只有 check_one 请求时调用；不构建它用不到的网格。
     void rebuild_for_check_one(std::size_t expected_queries = 0);
+    void prepare_check_one_batch(std::uint8_t common_group, std::size_t expected_queries);
     void hint_check_one_queries(std::size_t n) noexcept { expected_check_one_queries_ = n; }
 
  /// 检 group A 与 group B；每对命中调用一次 fn（按句柄升序的报告顺序不保证，
@@ -50,9 +51,17 @@ public:
     [[nodiscard]] std::uint64_t static_build_count() const noexcept { return static_builds_; }
     [[nodiscard]] std::size_t item_count() const noexcept { return item_count_; }
     [[nodiscard]] std::uint64_t candidate_count() const noexcept { return candidate_count_; }
-
+    [[nodiscard]] std::uint64_t check_one_index_build_count() const noexcept {
+        return check_one_index_builds_;
+    }
+    [[nodiscard]] std::uint64_t check_one_fast_reuse_count() const noexcept {
+        return check_one_fast_reuses_;
+    }
 private:
-    void rebuild_(bool build_grid);
+    struct compact_boxes {
+        std::vector<float> min_x, min_y, max_x, max_y;
+    };
+    void rebuild_(bool build_grid, bool restore_batch = false);
 
     struct item_ref {
         handle h;
@@ -92,6 +101,14 @@ private:
         handle h;
         item_hot hot;
     };
+    struct pool_epoch_snapshot {
+        std::uint64_t group_epoch, raw_mutable_epoch, topology_epoch, side_epoch;
+        bool operator==(const pool_epoch_snapshot&) const = default;
+        static pool_epoch_snapshot from(const container_pool& pool, std::uint8_t group) noexcept {
+            return {pool.group_epoch(group), pool.raw_mutable_epoch(),
+                    pool.topology_epoch(), pool.side_table().epoch()};
+        }
+    };
     struct static_entry {
         std::uint32_t static_idx;
         std::uint8_t starts;
@@ -112,10 +129,6 @@ private:
         std::uint64_t key;
         handle a, b;
     };
-    struct csr_entry {
-        std::uint32_t idx;
-        std::uint8_t group;
-    };
     struct sparse_entry {
         std::uint64_t key;
         std::uint32_t idx;
@@ -127,10 +140,18 @@ private:
 
     [[nodiscard]] static item_hot make_hot(const hit_entry& e, const container& c) noexcept;
     [[nodiscard]] bool quantize(hit_aabb box, cell_span& span) const noexcept;
-    [[nodiscard]] std::size_t dense_index(std::int32_t x, std::int32_t y) const noexcept;
-    [[nodiscard]] std::pair<std::size_t, std::size_t>
-    cell_slice(std::int32_t x, std::int32_t y) const noexcept;
-    void build_check_one_index(std::uint64_t pose_epoch);
+    struct check_one_index {
+        cell_span bounds{};
+        std::vector<std::size_t> dense_offsets;
+        std::vector<sparse_cell> sparse_cells;
+        std::vector<std::uint32_t> entries, large;
+        compact_boxes boxes;
+        std::pair<std::size_t, std::size_t> slice(std::int32_t x, std::int32_t y) const noexcept;
+    };
+    bool watch_ready(static_watch& watch);
+    bool scan_check_one_targets(std::uint8_t group, bool building);
+    void build_check_one_index(check_one_index& index, std::uint8_t group, bool use_static);
+    void gather_check_one(const check_one_index& index, cell_span span, hit_aabb box);
     bool scan_pair_items(bool building);
     bool prepare_static_index(std::uint8_t gA, std::uint8_t gB);
     bool build_static_index(std::uint8_t gA, std::uint8_t gB);
@@ -145,7 +166,7 @@ private:
     std::size_t item_count_ = 0;
     std::uint64_t candidate_count_ = 0;
     std::uint64_t built_all_epoch_ = 0;
-    std::uint64_t built_pose_epoch_ = 0;
+    std::uint64_t pool_generation_ = 0;
 
     std::vector<handle> hit_buffer_;
     std::uint8_t static_group_ = 0;
@@ -167,17 +188,28 @@ private:
 
     std::size_t expected_check_one_queries_ = 0;
     std::size_t check_one_calls_since_rebuild_ = 0;
-    bool check_one_index_valid_ = false;
     bool check_one_index_in_use_ = false;
-    std::uint64_t check_one_pose_epoch_ = 0;
-    cell_span dense_bounds_{};
-    std::vector<std::size_t> dense_offsets_;
+    bool check_one_live_ = false;
+    bool check_one_dynamic_valid_ = false;
+    std::uint8_t check_one_dynamic_group_ = 0;
+    check_one_index check_one_dynamic_index_;
+    std::uint64_t check_one_index_builds_ = 0;
+    std::uint64_t check_one_fast_reuses_ = 0;
+
+    bool check_one_static_valid_ = false;
+    bool check_one_static_active_ = false;
+    std::uint8_t check_one_static_group_ = 0;
+    std::uint64_t check_one_static_all_epoch_ = 0;
+    std::vector<pool_epoch_snapshot> check_one_pool_epochs_;
+    std::vector<static_snapshot> check_one_static_snapshots_;
+    check_one_index check_one_static_index_;
+    static_watch check_one_watch_;
+    // 非目标只保留本轮回调失效时还原原始顺序和形状所需的引用。
+    std::vector<item_ref> check_one_other_refs_;
+
     std::vector<std::size_t> dense_cursor_;
     std::vector<std::pair<std::uint32_t, cell_span>> indexed_items_;
     std::vector<sparse_entry> sparse_entries_;
-    std::vector<sparse_cell> sparse_cells_;
-    std::vector<csr_entry> csr_entries_;
-    std::vector<std::uint32_t> large_items_;
     std::vector<std::uint32_t> stamps_;
     std::vector<std::uint32_t> query_candidates_;
     std::uint32_t query_stamp_ = 0;

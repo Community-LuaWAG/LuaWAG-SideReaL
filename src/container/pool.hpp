@@ -107,6 +107,7 @@ public:
         if (c != nullptr) {
             ++all_epoch_;
             ++pose_epoch_;
+            ++raw_mutable_epoch_;
         }
         return const_cast<container*>(c);
     }
@@ -129,9 +130,15 @@ public:
     }
     [[nodiscard]] std::uint64_t all_epoch() const noexcept { return all_epoch_; }
     [[nodiscard]] std::uint64_t pose_epoch() const noexcept { return pose_epoch_; }
+    [[nodiscard]] std::uint64_t group_epoch(std::uint8_t group) const noexcept {
+        return group_epoch_[group];
+    }
+    [[nodiscard]] std::uint64_t raw_mutable_epoch() const noexcept { return raw_mutable_epoch_; }
+    [[nodiscard]] std::uint64_t topology_epoch() const noexcept { return topology_epoch_; }
 
     /// 查询；句柄无效 ⇒ L3（旧句柄被使用必须报错）。
     [[nodiscard]] container* get(handle h);
+    void write_container(handle h, const container& next);
 
     /// 查询失效**原因**；有效返回 `handle_failure::none`。**不报错、不改状态。**
     ///
@@ -215,6 +222,9 @@ private:
     [[nodiscard]] const container* get_const_(handle h) const;
     std::uint64_t all_epoch_ = 0;
     std::uint64_t pose_epoch_ = 0;
+    std::array<std::uint64_t, 256> group_epoch_{};
+    std::uint64_t raw_mutable_epoch_ = 0;
+    std::uint64_t topology_epoch_ = 0;
     struct slot_meta {
         std::uint32_t gen = 1;   ///< 该槽当前代号（从 1 起；见 container.hpp）
         std::uint8_t state = 0;  ///< 0 空闲 / 1 存活 / 2 已标记 dead
@@ -256,6 +266,7 @@ public:
 
     /// 按句柄路由到所属池；任何无效 ⇒ L3。
     [[nodiscard]] container* get(handle h);
+    void write_container(handle h, const container& next);
 
     /// 按句柄路由；无效 ⇒ nullptr（不报错）。
     /// 【为什么需要它】Lua 侧要回答"这个句柄还活着吗"，那是**正常查询**，
@@ -270,6 +281,7 @@ public:
     [[nodiscard]] const container* try_get_const(handle h) const noexcept;
     [[nodiscard]] std::uint64_t all_epoch_sum() const noexcept;
     [[nodiscard]] std::uint64_t pose_epoch_sum() const noexcept;
+    [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
 
     /// 按句柄路由并回答失效**原因**（见 `container_pool::probe`）。**不报错、不改状态。**
     [[nodiscard]] handle_failure probe(handle h) const noexcept {
@@ -323,7 +335,9 @@ public:
     [[nodiscard]] const container_pool& pool(std::uint32_t id) const;
 
 private:
+    [[nodiscard]] container_pool& pool_for_handle(handle h);
     std::vector<std::unique_ptr<container_pool>> pools_;
+    std::uint64_t generation_ = 0;
     std::vector<recycled_record> recycled_;
     class_registry classes_;
 };

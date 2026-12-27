@@ -50,6 +50,7 @@ void container_side_table::add(std::uint32_t index, const hit_entry& e) {
     entries_.push_back(e);
  // 条目的 container 必须与下标一致（双向一致是 swap-remove 的前提）
     entries_.back().container = index;
+    ++epoch_;
 }
 
 void container_side_table::remove(std::uint32_t index) {
@@ -70,6 +71,7 @@ void container_side_table::remove(std::uint32_t index) {
     slot_[moved.container] = ei;
     entries_.pop_back();
     slot_[index] = none;
+    ++epoch_;
 }
 
 void container_side_table::update(std::uint32_t index, const hit_entry& e) {
@@ -80,6 +82,7 @@ void container_side_table::update(std::uint32_t index, const hit_entry& e) {
     }
     entries_[ei] = e;
     entries_[ei].container = index;
+    ++epoch_;
 }
 
 const hit_entry* container_side_table::find(std::uint32_t index) const noexcept {

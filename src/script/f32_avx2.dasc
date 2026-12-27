@@ -1,0 +1,490 @@
+// Win64 leaf: RCX columns, RDX aligned uniform vectors, R8D count, R9 lane offsets.
+// YMM0..2 are scratch. Each persistent register has one copy per unrolled part.
+|.arch x64
+|.section code
+|.actionlist f32_actions
+
+enum class Pattern : uint8_t { plain, pair, flip, disjoint, overlap };
+
+template<class F>
+void inputs(const Op& op, F visit) {
+    if (op.code == Code::load || op.code == Code::index) return;
+    visit(op.a);
+    if (op.code >= Code::add && (op.code < Code::neg || op.code >= Code::min)) visit(op.b);
+    if (op.code >= Code::clamp) visit(op.c);
+    if (op.code >= Code::select_lt) visit(op.d);
+}
+
+bool disjoint(const Plan& plan, const Op& low, const Op& high) {
+    if (low.b < first_literal || high.b < first_literal) return false;
+    if (low.code != Code::select_lt && low.code != Code::select_le) return false;
+    if (high.code != Code::select_gt && high.code != Code::select_ge) return false;
+    const float lo = plan.constants[low.b - first_literal];
+    const float hi = plan.constants[high.b - first_literal];
+    return lo < hi || (lo == hi && (low.code == Code::select_lt || high.code == Code::select_gt));
+}
+
+struct Emitter {
+    dasm_State* state;
+    int locations[slots]{};
+    int offsets[slots]{};
+    Pattern patterns[max_ir]{};
+    int frame = 160;
+    int mask = 15;
+    int producer_uniform = 1;
+    bool has_neg = false;
+
+    // Analyze definitions, not register names. A write kills the old value
+    // after reading its inputs, while a store only writes a column.
+    void analyze(const Plan& plan) {
+        unsigned live = 0;
+        unsigned after[max_ir];
+        auto propagate = [&](const Op& op) {
+            if (op.code != Code::store) live &= ~(1u << op.dst);
+            inputs(op, [&](int id) {
+                if (id < max_regs) live |= 1u << id;
+            });
+        };
+        for (int pc = plan.size - 1; pc >= 0; --pc) {
+            const auto& op = plan.ops[pc];
+            if (op.code == Code::loop_begin) continue;
+            if (op.code == Code::loop_end) {
+                // The body is straight-line. Merge its live-ins with the exit
+                // set before the outer scan records liveness on the back edge.
+                const unsigned exit = live;
+                for (int i = pc - 1; i >= op.a; --i) propagate(plan.ops[i]);
+                live |= exit;
+                continue;
+            }
+            after[pc] = live;
+            propagate(op);
+        }
+        for (int pc = 0; pc + 1 < plan.size; ++pc) {
+            const auto& op = plan.ops[pc];
+            if (op.code < Code::add || op.code > Code::max) continue;
+            const auto& next = plan.ops[pc + 1];
+            if (next.code >= Code::loop) continue;
+            const int tmp = op.dst;
+            const unsigned bit = 1u << tmp;
+            if (op.code == Code::neg && op.a != tmp && next.code >= Code::select_lt &&
+                next.dst == op.a && next.a != tmp && next.b != tmp &&
+                ((next.c == tmp && next.d == op.a) || (next.c == op.a && next.d == tmp))) {
+                if (!(after[pc + 1] & bit)) {
+                    patterns[pc] = Pattern::flip;
+                    ++pc;
+                    continue;
+                }
+                if (pc + 2 == plan.size || next.c != tmp || next.a == op.a) continue;
+                const auto& last = plan.ops[pc + 2];
+                if (last.code < Code::select_lt || last.code > Code::select_eq ||
+                    last.dst != op.a || last.a != next.a ||
+                    last.b == tmp || last.b == op.a || last.c != tmp || last.d != op.a ||
+                    (after[pc + 2] & bit)) continue;
+                patterns[pc] = disjoint(plan, next, last) || disjoint(plan, last, next)
+                    ? Pattern::disjoint : Pattern::overlap;
+                pc += 2;
+                continue;
+            }
+            int uses = 0;
+            inputs(next, [&](int id) { uses += id == tmp; });
+            const bool overwritten = next.code != Code::store && next.dst == tmp;
+            if (uses == 1 && (overwritten || !(after[pc + 1] & bit))) {
+                patterns[pc] = Pattern::pair;
+                // A comparison, a third input or a spilled RHS can reuse
+                // YMM1 before the next part needs the producer's uniform.
+                if (op.a >= max_regs && (next.code >= Code::clamp ||
+                    (next.b < max_regs && next.b != tmp && next.code >= Code::add)))
+                    producer_uniform = 3;
+                ++pc;
+            }
+        }
+    }
+
+    int allocate(Plan& plan) {
+        int freq[slots]{};
+        bool has_abs = false;
+        int weight = 1;
+        for (int pc = 0; pc < plan.size; ++pc) {
+            const auto& op = plan.ops[pc];
+            if (op.code == Code::loop_begin || op.code == Code::loop_end) {
+                weight = op.code == Code::loop_begin ? op.a : 1;
+                continue;
+            }
+            has_neg |= op.code == Code::neg;
+            has_abs |= op.code == Code::abs;
+            if (op.code != Code::store && patterns[pc] == Pattern::plain) freq[op.dst] += weight;
+            inputs(op, [&](int id) { freq[id] += weight; });
+            if (patterns[pc] != Pattern::plain) {
+                freq[op.dst] -= weight;
+                if (patterns[pc] == Pattern::disjoint || patterns[pc] == Pattern::overlap)
+                    freq[op.dst] -= weight;
+            }
+        }
+        int offset = 0;
+        for (int id = max_regs; id < first_literal + plan.literals; ++id) {
+            if (id < first_literal) {
+                if (!freq[id]) continue;
+                plan.scalar_mask |= 1u << (id - max_regs);
+            }
+            offsets[id] = offset;
+            offset += 32;
+        }
+        const int live_regs = std::count_if(freq, freq + max_regs, [](int n) { return n > 0; });
+        int next = producer_uniform == 3 ? 4 : 3;
+        const int limit = 16 - int(has_neg || has_abs);
+        // Favor independent vector chains. Cache the hottest uniforms in
+        // leftover registers without reducing the unroll width.
+        const int width = std::clamp((limit - next) / std::max(1, live_regs), 2, 4);
+        for (;;) {
+            const int id = std::max_element(freq, freq + max_regs) - freq;
+            if (!freq[id]) break;
+            freq[id] = 0;
+            if (next + width <= limit) {
+                locations[id] = next;
+                next += width;
+            } else {
+                locations[id] = -frame;
+                frame += width * 32;
+            }
+        }
+        auto** Dst = &state;
+        | sub rsp, frame
+        for (int r = 6; r < 16; ++r) {
+            | vmovdqu [rsp+(r-6)*16], xmm(r)
+        }
+        if (has_neg || has_abs) {
+            mask = next++;
+            | vpcmpeqd ymm(mask), ymm(mask), ymm(mask)
+            if (has_neg) {
+                | vpslld ymm(mask), ymm(mask), 31
+            } else {
+                | vpsrld ymm(mask), ymm(mask), 1
+            }
+        }
+        for (; next < 16; ++next) {
+            const int id = std::max_element(freq + max_regs, freq + first_literal + plan.literals) - freq;
+            if (freq[id] < 2) break;
+            locations[id] = next;
+            freq[id] = 0;
+            | vmovaps ymm(next), [rdx+offsets[id]]
+        }
+        return width;
+    }
+
+    bool memory(int id) const {
+        return id >= max_regs && !locations[id];
+    }
+
+    int source(int id, int part, int temp, int folded = -1) {
+        if (id == folded) return 0;
+        auto** Dst = &state;
+        const int loc = locations[id];
+        if (loc > 0) return id < max_regs ? loc + part : loc;
+        if (id >= max_regs) {
+            | vmovaps ymm(temp), [rdx+offsets[id]]
+        } else {
+            | vmovups ymm(temp), [rsp+part*32-loc]
+        }
+        return temp;
+    }
+
+    void compare(const Op& op, int part, int dst, int a, int folded, bool invert = false) {
+        auto** Dst = &state;
+        static constexpr int predicates[] = {1, 2, 30, 29, 0};
+        // Toggling bit 2 complements the predicate, including unordered lanes.
+        const int pred = predicates[int(op.code) - int(Code::select_lt)] ^ (invert ? 4 : 0);
+        if (memory(op.b)) {
+            | vcmpps ymm(dst), ymm(a), yword [rdx+offsets[op.b]], pred
+        } else {
+            const int b = source(op.b, part, dst, folded);
+            | vcmpps ymm(dst), ymm(a), ymm(b), pred
+        }
+    }
+
+    void flip(const Op& op, const Op& last, Pattern pattern, int part, int a, int dst) {
+        auto** Dst = &state;
+        compare(op, part, 0, a, -1, op.c == op.dst);
+        if (pattern != Pattern::flip) {
+            compare(last, part, 1, a, -1);
+            if (pattern == Pattern::disjoint) {
+                | vorps ymm0, ymm0, ymm1
+            } else {
+                // Both selects refer to the same saved -R. Only lanes not
+                // already flipped can change on the second select.
+                | vandnps ymm1, ymm0, ymm1
+                | vandps ymm1, ymm1, ymm(mask)
+            }
+        }
+        | vandps ymm0, ymm0, ymm(mask)
+        const int loc = locations[op.dst];
+        if (loc < 0) {
+            | vxorps ymm0, ymm0, yword [rsp+part*32-loc]
+        } else {
+            | vxorps ymm(dst), ymm(dst), ymm0
+        }
+        if (pattern == Pattern::overlap) {
+            | vxorps ymm(dst), ymm(dst), ymm1
+        }
+    }
+
+    void emit(const Op& op, int part, int dst, int a, int folded, bool producer) {
+        auto** Dst = &state;
+        const int offset = part * 32;
+        switch (op.code) {
+        case Code::load:
+            | vmovups ymm(dst), [r10+rax*4+offset]
+            return;
+        case Code::index:
+            | vmovd xmm0, eax
+            | vpbroadcastd ymm0, xmm0
+            | vpaddd ymm0, ymm0, [r9+offset]
+            | vcvtdq2ps ymm(dst), ymm0
+            return;
+        case Code::store:
+            | vmovups [r10+rax*4+offset], ymm(a)
+            return;
+        case Code::mov:
+            | vmovaps ymm(dst), ymm(a)
+            return;
+        case Code::neg:
+            | vxorps ymm(dst), ymm(a), ymm(mask)
+            return;
+        case Code::abs:
+            if (has_neg) {
+                | vandnps ymm(dst), ymm(mask), ymm(a)
+            } else {
+                | vandps ymm(dst), ymm(a), ymm(mask)
+            }
+            return;
+        case Code::sqrt:
+            | vsqrtps ymm(dst), ymm(a)
+            return;
+        case Code::floor:
+            | vroundps ymm(dst), ymm(a), 9
+            return;
+        default: break;
+        }
+        if (op.code >= Code::select_lt) {
+            // Keep a folded value in YMM0 across the compare.
+            const bool swap = op.c == folded;
+            compare(op, part, 1, a, folded, swap);
+            const int no = source(swap ? op.c : op.d, part, 0, folded);
+            const int yes = swap ? op.d : op.c;
+            if (memory(yes)) {
+                | vblendvps ymm(dst), ymm(no), yword [rdx+offsets[yes]], ymm1
+            } else if (locations[yes] < 0) {
+                | vblendvps ymm(dst), ymm(no), yword [rsp+offset-locations[yes]], ymm1
+            } else {
+                const int y = source(yes, part, 2);
+                | vblendvps ymm(dst), ymm(no), ymm(y), ymm1
+            }
+            return;
+        }
+        const bool mem = memory(op.b) && op.code != Code::fma;
+        const int b = mem ? -1 : source(op.b, part, producer ? 0 : 1, folded);
+        switch (op.code) {
+        case Code::add:
+            if (mem) {
+                | vaddps ymm(dst), ymm(a), yword [rdx+offsets[op.b]]
+            } else {
+                | vaddps ymm(dst), ymm(a), ymm(b)
+            }
+            break;
+        case Code::sub:
+            if (mem) {
+                | vsubps ymm(dst), ymm(a), yword [rdx+offsets[op.b]]
+            } else {
+                | vsubps ymm(dst), ymm(a), ymm(b)
+            }
+            break;
+        case Code::mul:
+            if (mem) {
+                | vmulps ymm(dst), ymm(a), yword [rdx+offsets[op.b]]
+            } else {
+                | vmulps ymm(dst), ymm(a), ymm(b)
+            }
+            break;
+        case Code::div:
+            if (mem) {
+                | vdivps ymm(dst), ymm(a), yword [rdx+offsets[op.b]]
+            } else {
+                | vdivps ymm(dst), ymm(a), ymm(b)
+            }
+            break;
+        case Code::min:
+            if (mem) {
+                | vminps ymm(dst), ymm(a), yword [rdx+offsets[op.b]]
+            } else {
+                | vminps ymm(dst), ymm(a), ymm(b)
+            }
+            break;
+        case Code::max:
+            if (mem) {
+                | vmaxps ymm(dst), ymm(a), yword [rdx+offsets[op.b]]
+            } else {
+                | vmaxps ymm(dst), ymm(a), ymm(b)
+            }
+            break;
+        case Code::clamp: {
+            const int lower = op.c == folded ? 1 : 0;
+            if (mem) {
+                | vmaxps ymm(lower), ymm(a), yword [rdx+offsets[op.b]]
+            } else {
+                | vmaxps ymm(lower), ymm(a), ymm(b)
+            }
+            if (memory(op.c)) {
+                | vminps ymm(dst), ymm(lower), yword [rdx+offsets[op.c]]
+            } else {
+                const int hi = source(op.c, part, 1, folded);
+                | vminps ymm(dst), ymm(lower), ymm(hi)
+            }
+            break;
+        }
+        case Code::fma: {
+            if (op.c == folded) {
+                | vfmadd231ps ymm0, ymm(a), ymm(b)
+            } else {
+                // Preserve b when it is the forwarded operand.
+                const int acc = op.b == folded ? 1 : 0;
+                if (a != acc) {
+                    | vmovaps ymm(acc), ymm(a)
+                }
+                if (memory(op.c)) {
+                    | vfmadd213ps ymm(acc), ymm(b), yword [rdx+offsets[op.c]]
+                } else if (locations[op.c] < 0) {
+                    | vfmadd213ps ymm(acc), ymm(b), yword [rsp+offset-locations[op.c]]
+                } else {
+                    const int c = source(op.c, part, 2);
+                    | vfmadd213ps ymm(acc), ymm(b), ymm(c)
+                }
+                if (acc != 0) {
+                    | vmovaps ymm0, ymm(acc)
+                }
+            }
+            if (dst != 0) {
+                | vmovaps ymm(dst), ymm0
+            }
+            break;
+        }
+        default: break;
+        }
+    }
+
+    void emit_loop(const Plan& plan, int width) {
+        auto** Dst = &state;
+        const int stride = width * 8;
+        | cmp eax, r8d
+        | jg >2
+        |.align 32
+        |1:
+        for (int pc = 0; pc < plan.size; ++pc) {
+            const auto pattern = patterns[pc];
+            const auto& first = plan.ops[pc];
+            if (first.code == Code::loop_begin) {
+                | mov r11d, int(first.a)
+                |3:
+                continue;
+            }
+            if (first.code == Code::loop_end) {
+                | dec r11d
+                | jnz <3
+                continue;
+            }
+            if (pattern != Pattern::plain) ++pc;
+            const auto& op = plan.ops[pc];
+            if (pattern == Pattern::disjoint || pattern == Pattern::overlap) ++pc;
+            if (op.code == Code::load || op.code == Code::store) {
+                const int col = op.code == Code::load ? op.a : op.dst;
+                | mov r10, [rcx+col*8]
+            }
+            const int loc = locations[op.dst];
+            const int folded = pattern == Pattern::pair ? first.dst : -1;
+            // YMM2 holds the leading input across all parts. A paired
+            // producer uses YMM1 and forwards its rounded result in YMM0.
+            const bool hoist = memory(op.a);
+            if (hoist) source(op.a, 0, 2);
+            const bool hoist_first = folded >= 0 && memory(first.a);
+            if (hoist_first) source(first.a, 0, producer_uniform);
+            for (int part = 0; part < width; ++part) {
+                if (folded >= 0) {
+                    const int a = hoist_first ? producer_uniform : source(first.a, part, 1);
+                    emit(first, part, 0, a, -1, true);
+                }
+                const int dst = loc > 0 ? loc + part : 0;
+                int a = 2;
+                if (!hoist && op.code != Code::load && op.code != Code::index)
+                    a = source(op.a, part, 2, folded);
+                if (pattern == Pattern::plain || pattern == Pattern::pair)
+                    emit(op, part, dst, a, folded, false);
+                else
+                    flip(op, plan.ops[pc], pattern, part, a, dst);
+                if (op.code != Code::store && loc < 0) {
+                    | vmovups [rsp+part*32-loc], ymm0
+                }
+            }
+        }
+        | add eax, stride
+        | cmp eax, r8d
+        | jle <1
+        |2:
+    }
+
+    void generate(Plan& plan) {
+        auto** Dst = &state;
+        // Win64 argument 5, before allocate() moves rsp.
+        | mov eax, dword [rsp+40]
+        const int width = allocate(plan);
+        | sub r8d, width*8
+        emit_loop(plan, width);
+        if (width == 3) {
+            // Move the last valid start from count - 24 to count - 8.
+            | add r8d, 16
+            emit_loop(plan, 1);
+        }
+        | vzeroupper
+        for (int r = 6; r < 16; ++r) {
+            | vmovdqu xmm(r), [rsp+(r-6)*16]
+        }
+        | add rsp, frame
+        | ret
+    }
+};
+
+void compile_kernel(lua_State* L, Plan& plan) {
+    if (!has_avx2() || (plan.needs_fma && !has_fma())) return;
+    dasm_State state{};
+    Emitter emitter{&state};
+    int labels[10];
+    state.maxsection = 1;
+    state.lglabels = labels;
+    state.lgsize = sizeof(labels);
+    auto& section = state.sections[0];
+    section.bsize = (512 + 192 * plan.size) * sizeof(int);
+    section.buf = static_cast<int*>(lua_newuserdata(L, section.bsize));
+    section.epos = section.bsize / sizeof(int) - DASM_MAXSECPOS;
+    dasm_setup(&emitter.state, f32_actions);
+    emitter.analyze(plan);
+    emitter.generate(plan);
+    size_t bytes = 0;
+    int status = dasm_link(&emitter.state, &bytes);
+    if (status) luaL_error(L, "f32: DynASM link error %d", status);
+    void* code = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!code) luaL_error(L, "f32: VirtualAlloc error %d", int(GetLastError()));
+    status = dasm_encode(&emitter.state, code);
+    DWORD old;
+    if (status || !VirtualProtect(code, bytes, PAGE_EXECUTE_READ, &old) ||
+        !FlushInstructionCache(GetCurrentProcess(), code, bytes)) {
+        const int error = status ? status : int(GetLastError());
+        VirtualFree(code, 0, MEM_RELEASE);
+        luaL_error(L, "f32: kernel creation error %d", error);
+    }
+    plan.kernel = reinterpret_cast<Plan::Kernel>(code);
+    lua_pop(L, 1);
+}
+
+int free_kernel(lua_State* L) {
+    auto& plan = *static_cast<Plan*>(lua_touserdata(L, 1));
+    if (plan.kernel) VirtualFree(reinterpret_cast<void*>(plan.kernel), 0, MEM_RELEASE);
+    plan.kernel = nullptr;
+    return 0;
+}

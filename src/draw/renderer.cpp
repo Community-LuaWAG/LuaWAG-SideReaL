@@ -690,6 +690,7 @@ void renderer::reset_for_reload() noexcept {
     frame_vertices_.clear();
     instance_batches_.clear();
     instance_stream_.clear();
+    instance_floats_ = 0;
     batch_vertex_count_ = 0;
     batch_index_count_ = 0;
     state_ = draw_state_override{};
@@ -2192,6 +2193,7 @@ void renderer::sort_and_emit_draws_(const band_def* mask_band) {
     frame_vertices_.clear();
     instance_batches_.clear();
     instance_stream_.clear();
+    instance_floats_ = 0;
 }
 
 void renderer::flush_batch_() {

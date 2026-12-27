@@ -121,6 +121,8 @@ container* container_pool::try_allocate(handle& out) noexcept {
     out = make_handle(pool_id_, idx, m.gen);
     ++all_epoch_;
     ++pose_epoch_;
+    ++topology_epoch_;
+    ++group_epoch_[0];
     check_warning_();
     return &c;
 }
@@ -142,7 +144,18 @@ container* container_pool::get(handle h) {
     const container* c = get_const_(h);
     ++all_epoch_;
     ++pose_epoch_;
+    ++raw_mutable_epoch_;
     return const_cast<container*>(c);
+}
+
+void container_pool::write_container(handle h, const container& next) {
+    auto& slot = *const_cast<container*>(get_const_(h));
+    const auto old_group = slot.group;
+    slot = next;
+    ++all_epoch_;
+    ++pose_epoch_;
+    ++group_epoch_[old_group];
+    if (next.group != old_group) ++group_epoch_[next.group];
 }
 
 const container* container_pool::get_const_(handle h) const {
@@ -182,6 +195,8 @@ void container_pool::kill(handle h) {
     dead_.push_back(idx);
     m.state = 2;
     ++all_epoch_;
+    ++topology_epoch_;
+    ++group_epoch_[data_[idx].group];
     live_bits_[idx >> 6] &= ~(std::uint64_t{1} << (idx & 63u));
  // alive_ 不变：标记 dead 的槽在帧末回收前仍然占用
 }
@@ -238,6 +253,7 @@ void container_pool::recycle_dead(std::vector<recycled_record>* out) {
     if (!dead_.empty()) {
         ++all_epoch_;
         ++pose_epoch_;
+        ++topology_epoch_;
     }
     for (const std::uint32_t idx : dead_) {
         slot_meta& m = meta_[idx];
@@ -292,6 +308,7 @@ void container_pool_set::clear_all() noexcept {
  // 不派发 del / kill：旧 Lua 即将关闭，回调没有落脚点。
     pools_.clear();
     recycled_.clear();
+    ++generation_;
 }
 
 void container_pool_set::reset_classes() noexcept {
@@ -308,13 +325,21 @@ container* container_pool_set::allocate(std::uint32_t pool_id, handle& out) {
     return pools_[pool_id]->allocate(out);
 }
 
-container* container_pool_set::get(handle h) {
+container_pool& container_pool_set::pool_for_handle(handle h) {
     const std::uint32_t id = handle_pool(h);
     if (id >= pools_.size()) {
         fail_internal("容器句柄失效：池 id " + std::to_string(id) +
                       " 不存在（handle=" + std::to_string(h) + "）");
     }
-    return pools_[id]->get(h);
+    return *pools_[id];
+}
+
+container* container_pool_set::get(handle h) {
+    return pool_for_handle(h).get(h);
+}
+
+void container_pool_set::write_container(handle h, const container& next) {
+    pool_for_handle(h).write_container(h, next);
 }
 
 const container* container_pool_set::try_get_const(handle h) const noexcept {
@@ -335,12 +360,7 @@ std::uint64_t container_pool_set::pose_epoch_sum() const noexcept {
 }
 
 void container_pool_set::kill(handle h) {
-    const std::uint32_t id = handle_pool(h);
-    if (id >= pools_.size()) {
-        fail_internal("容器句柄失效：池 id " + std::to_string(id) +
-                      " 不存在（handle=" + std::to_string(h) + "）");
-    }
-    pools_[id]->kill(h);
+    pool_for_handle(h).kill(h);
 }
 
 void container_pool_set::recycle_dead() {

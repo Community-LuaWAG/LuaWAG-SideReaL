@@ -57,11 +57,13 @@ public:
     [[nodiscard]] const hit_entry* find(std::uint32_t index) const noexcept;
 
     [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_; }
     [[nodiscard]] const hit_entry& at(std::size_t i) const noexcept {
         return entries_[i];
     }
 
 private:
+    std::uint64_t epoch_ = 0;
     std::vector<std::uint16_t> slot_; ///< 长 = pool_capacity；值 = entries 下标 / none
     std::vector<hit_entry> entries_;  ///< 密集
 };

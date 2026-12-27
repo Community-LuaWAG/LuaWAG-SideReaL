@@ -32,6 +32,7 @@
 #pragma once
 
 #include "draw/gl_api.hpp"
+#include "draw/instance_positions.hpp"
 #include "light/light.hpp"
 #include "light/occluder_pool.hpp"
 #include "platform/window.hpp"
@@ -1091,10 +1092,12 @@ public:
                         float width, float height, const float* xy, std::size_t count,
                         std::uint64_t batch_id = 0, std::uint64_t uv_epoch = 0,
                         const float* regions = nullptr, std::size_t first = 0);
+    // When supplied, bank owns xy at the given first pair and its bounds cover the whole page.
     bool submit_instances(std::uint64_t image, std::int64_t layer, double z,
                         float width, float height, const float* xy, std::size_t count,
                         std::uint64_t batch_id, std::uint64_t uv_epoch,
-                        const float* regions, std::size_t first, bool fast_only);
+                        const float* regions, std::size_t first, bool fast_only,
+                        const position_bank* bank = nullptr);
 
  /// 四任意点的四边形：**源固定为整张图**（纯位置版，无关，见）。
  ///
@@ -1329,6 +1332,7 @@ private:
     gl_api::uint_t quad_ibo_ = 0;
 
     struct instance_batch {
+        std::shared_ptr<const float[]> positions;
         std::size_t stream_begin; // float 偏移；两种记录共用同一段缓冲
         gl_api::int_t count;
         bool pixel_bounds;
@@ -1345,6 +1349,7 @@ private:
     };
     std::vector<instance_batch> instance_batches_;
     std::vector<float> instance_stream_;
+    std::size_t instance_floats_ = 0;
     struct region_buffer {
         std::uint64_t batch_id, epoch, image;
         double width, height;

@@ -910,6 +910,8 @@ bool engine::commit_reload_scripts() {
     script().destroy();
     // Pending collision callbacks belonged to the VM that just closed.
     collision_requests().clear();
+    col_one_bloom_ = 0;
+    col_dispatching_ = false;
 
     if (!initialize_script_runtime(*this)) {
         reload_status_->set_phase(reload::phase::runtime_failed,

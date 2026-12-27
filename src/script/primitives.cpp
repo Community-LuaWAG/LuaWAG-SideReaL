@@ -32,6 +32,8 @@
 #include "script/hook.hpp"
 #include "script/state.hpp"
 #include "script/u32.hpp"
+#include "script/f32.hpp"
+#include "script/f32_pool.hpp"
 #include "script/instance_batch.hpp"
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -46,6 +48,7 @@
 
 #include <string_view>
 #include <algorithm>
+#include <climits>
 #include <filesystem>
 #include <cmath>
 #include <cstdint>
@@ -1135,7 +1138,10 @@ instance_batch* check_instance_batch(lua_State* L) {
 
 int l_instance_gc(lua_State* L) {
     auto* batch = static_cast<instance_batch*>(lua_touserdata(L, 1));
-    if (transfer_of(L).live_batches.erase(batch)) delete[] batch->regions;
+    if (transfer_of(L).live_batches.erase(batch)) {
+        delete[] batch->regions;
+        batch->~instance_batch();
+    }
     return 0;
 }
 
@@ -1149,8 +1155,45 @@ bool ensure_regions(instance_batch& batch) {
 }
 
 #if defined(WAG_INSTANCE_AVX2)
+// Alternating lanes hold X and Y until the final horizontal reduction.
+struct PairExtrema {
+    __m256 lo, hi;
+
+    [[gnu::target("avx2")]]
+    PairExtrema() : lo(_mm256_set1_ps(draw::position_bounds::limit)),
+                    hi(_mm256_set1_ps(-draw::position_bounds::limit)) {}
+
+    [[gnu::target("avx2")]]
+    void include(__m256 pairs) {
+        lo = _mm256_min_ps(lo, pairs);
+        hi = _mm256_max_ps(hi, pairs);
+    }
+
+    [[gnu::target("avx2")]]
+    void finish(draw::position_bounds& bounds) const {
+        const auto l = _mm_min_ps(_mm256_castps256_ps128(lo), _mm256_extractf128_ps(lo, 1));
+        const auto h = _mm_max_ps(_mm256_castps256_ps128(hi), _mm256_extractf128_ps(hi, 1));
+        const auto mins = _mm_min_ps(l, _mm_movehl_ps(l, l));
+        const auto maxs = _mm_max_ps(h, _mm_movehl_ps(h, h));
+        float xy[4];
+        _mm_storeu_ps(xy, _mm_unpacklo_ps(mins, maxs));
+        bounds.extend({xy[0], xy[1], xy[2], xy[3]});
+    }
+};
+
 [[gnu::target("avx2")]]
-int interleave_u32(float* dst, const std::uint32_t* x, const std::uint32_t* y, int n) {
+inline void store_f32_pair(float* dst, __m256 a, __m256 b, PairExtrema& extrema) {
+    const auto lo = _mm256_unpacklo_ps(a, b);
+    const auto hi = _mm256_unpackhi_ps(a, b);
+    extrema.include(lo);
+    extrema.include(hi);
+    _mm256_storeu_ps(dst, _mm256_permute2f128_ps(lo, hi, 0x20));
+    _mm256_storeu_ps(dst + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+}
+
+[[gnu::target("avx2")]]
+int interleave_u32(float* dst, const std::uint32_t* x, const std::uint32_t* y, int n, draw::position_bounds& bounds) {
+    PairExtrema extrema;
     const auto sign = _mm256_set1_epi32(INT32_MIN);
     int i = 0;
     for (; i <= n - 8; i += 8) {
@@ -1161,19 +1204,21 @@ int interleave_u32(float* dst, const std::uint32_t* x, const std::uint32_t* y, i
             for (int j = i; j < i + 8; ++j) {
                 dst[2*j] = static_cast<float>(x[j]);
                 dst[2*j+1] = static_cast<float>(y[j]);
+                bounds.include(dst[2*j], dst[2*j+1]);
             }
             continue;
         }
         const auto fx = _mm256_cvtepi32_ps(vx), fy = _mm256_cvtepi32_ps(vy);
-        const auto lo = _mm256_unpacklo_ps(fx, fy), hi = _mm256_unpackhi_ps(fx, fy);
-        _mm256_storeu_ps(dst + 2*i, _mm256_permute2f128_ps(lo, hi, 0x20));
-        _mm256_storeu_ps(dst + 2*i + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+        store_f32_pair(dst + 2*i, fx, fy, extrema);
     }
+    extrema.finish(bounds);
     return i;
 }
 
 [[gnu::target("avx2")]]
-std::size_t stage_f32(float* dst, const unsigned char* src, std::size_t length) {
+std::size_t stage_f32(float* dst, const unsigned char* src, std::size_t length,
+                      draw::position_bounds& bounds) {
+    PairExtrema extrema;
     const auto exp = _mm256_set1_epi32(0x7f800000);
     std::size_t i = 0;
     for (; i + 8 <= length; i += 8) {
@@ -1181,21 +1226,142 @@ std::size_t stage_f32(float* dst, const unsigned char* src, std::size_t length) 
         const auto bad = _mm256_cmpeq_epi32(_mm256_and_si256(v, exp), exp);
         if (!_mm256_testz_si256(bad, bad)) break;
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), v);
+        extrema.include(_mm256_castsi256_ps(v));
     }
+    extrema.finish(bounds);
     return i;
 }
 #endif
 
 void write_columns(instance_batch& batch, int first, u32_column_view x, u32_column_view y, int n) {
-    float* dst = batch.active_positions() + first * 2;
+    if (!n) return;
+    float* dst = batch.spare_positions();
+    draw::position_bounds bounds;
     int i = 0;
 #if defined(WAG_INSTANCE_AVX2)
-    if (__builtin_cpu_supports("avx2")) i = interleave_u32(dst, x.values, y.values, n);
+    if (__builtin_cpu_supports("avx2")) i = interleave_u32(dst, x.values, y.values, n, bounds);
 #endif
     for (; i < n; ++i) {
         dst[2*i] = static_cast<float>(x.values[i]);
         dst[2*i+1] = static_cast<float>(y.values[i]);
+        bounds.include(dst[2*i], dst[2*i+1]);
     }
+    batch.commit_positions(first, n, bounds);
+}
+
+#if defined(WAG_INSTANCE_AVX2)
+[[gnu::target("avx2")]]
+int interleave_f32(float* dst, const float* x, const float* y, int n, draw::position_bounds& bounds) {
+    PairExtrema extrema;
+    const auto magnitude = _mm256_set1_epi32(0x7fffffff);
+    auto largest = _mm256_setzero_si256();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const auto a = _mm256_load_ps(x + i);
+        const auto b = _mm256_load_ps(y + i);
+        const auto ax = _mm256_and_si256(_mm256_castps_si256(a), magnitude);
+        const auto ay = _mm256_and_si256(_mm256_castps_si256(b), magnitude);
+        largest = _mm256_max_epi32(largest, _mm256_max_epi32(ax, ay));
+        store_f32_pair(dst + 2*i, a, b, extrema);
+    }
+    // NaNs can disappear in MINPS/MAXPS. Check the original bits, then replay
+    // only a failed slice in input order to locate the first invalid component.
+    const auto bad = _mm256_cmpgt_epi32(largest, _mm256_set1_epi32(0x7f7fffff));
+    if (_mm256_movemask_ps(_mm256_castsi256_ps(bad))) return 0;
+    extrema.finish(bounds);
+    return i;
+}
+#endif
+
+// Return the 1-based component index on failure, including the first bad SIMD lane.
+int interleave_tail(float* dst, const float* x, const float* y, int i, int end, draw::position_bounds& bounds) {
+    for (; i < end; ++i) {
+        if (!std::isfinite(x[i])) return 2*i + 1;
+        if (!std::isfinite(y[i])) return 2*i + 2;
+        dst[2*i] = x[i];
+        dst[2*i+1] = y[i];
+        bounds.include(x[i], y[i]);
+    }
+    return 0;
+}
+
+#if defined(WAG_INSTANCE_AVX2)
+struct InterleaveJob {
+    float* dst;
+    const float* x;
+    const float* y;
+    int count, chunk;
+    struct alignas(64) Result {
+        draw::position_bounds bounds;
+        int bad = 0;
+    };
+    Result results[f32_pool::max_participants]{};
+
+    static void run(void* context, int index) {
+        auto& job = *static_cast<InterleaveJob*>(context);
+        const int start = index * job.chunk;
+        if (start >= job.count) return;
+        const int end = std::min(start + job.chunk, job.count);
+        auto& result = job.results[index];
+        const int done = start + interleave_f32(job.dst + 2*start, job.x + start, job.y + start,
+                                                end - start, result.bounds);
+        if (done != end)
+            result.bad = interleave_tail(job.dst, job.x, job.y, done, end, result.bounds);
+    }
+};
+#endif
+
+int write_f32_columns(instance_batch& batch, int first, f32_column_view x, f32_column_view y, int n) {
+    if (!n) return 0;
+    float* dst = batch.spare_positions();
+    draw::position_bounds bounds;
+#if defined(WAG_INSTANCE_AVX2)
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx2 && n >= 16384) {
+        const int threads = f32_pool::threads();
+        const int chunk = ((n + threads - 1) / threads + 15) & ~15;
+        InterleaveJob job{dst, x.values, y.values, n, chunk};
+        f32_pool::run(threads, InterleaveJob::run, &job);
+        // Slices are ordered by input offset, independent of completion order.
+        for (int i = 0; i < threads; ++i) {
+            if (job.results[i].bad) return job.results[i].bad;
+            bounds.extend(job.results[i].bounds);
+        }
+    } else
+#endif
+    {
+        int done = 0;
+#if defined(WAG_INSTANCE_AVX2)
+        if (has_avx2) done = interleave_f32(dst, x.values, y.values, n, bounds);
+#endif
+        const int bad = interleave_tail(dst, x.values, y.values, done, n, bounds);
+        if (bad) return bad;
+    }
+    batch.commit_positions(first, n, bounds);
+    return 0;
+}
+
+int column_prefix(lua_State* L, int arg, int x, int y) {
+    if (lua_isnoneornil(L, arg)) {
+        luaL_argcheck(L, x == y, arg - 1, "column length mismatch");
+        return x;
+    }
+    luaL_checktype(L, arg, LUA_TNUMBER);
+    return batch_index(L, arg, 0, std::min(x, y));
+}
+
+int l_set_positions_f32_col(lua_State* L) {
+    auto* batch = check_instance_batch(L);
+    luaL_checktype(L, 2, LUA_TNUMBER);
+    const int first = batch_index(L, 2, 1, batch->count + 1);
+    const auto x = check_f32_column(L, 3);
+    const auto y = check_f32_column(L, 4);
+    const int n = column_prefix(L, 5, x.count, y.count);
+    luaL_argcheck(L, n <= batch->count - (first - 1), 5, "prefix exceeds remaining batch capacity");
+    const int bad = write_f32_columns(*batch, first - 1, x, y, n);
+    if (bad) return luaL_error(L, "set_positions_f32_col[%d].%s: expected a finite float",
+                               (bad + 1) / 2, bad % 2 ? "x" : "y");
+    return 0;
 }
 
 int l_set_positions_u32(lua_State* L) {
@@ -1205,13 +1371,7 @@ int l_set_positions_u32(lua_State* L) {
     const int first = batch_index(L, 2, 1, batch->count + 1);
     const auto x = check_u32_column(L, 3);
     const auto y = check_u32_column(L, 4);
-    int n = x.count;
-    if (lua_isnoneornil(L, 5)) {
-        luaL_argcheck(L, x.count == y.count, 4, "column length mismatch");
-    } else {
-        luaL_checktype(L, 5, LUA_TNUMBER);
-        n = batch_index(L, 5, 0, std::min(x.count, y.count));
-    }
+    const int n = column_prefix(L, 5, x.count, y.count);
     luaL_argcheck(L, n <= batch->count - (first - 1), 5, "prefix exceeds remaining batch capacity");
     write_columns(*batch, first - 1, x, y, n);
     return 0;
@@ -1233,9 +1393,10 @@ int l_set_positions_f32(lua_State* L) {
     if (count == 0) return 0;
 
     float* staged = batch->spare_positions();
+    draw::position_bounds bounds;
     std::size_t i = 0;
 #if defined(WAG_INSTANCE_AVX2)
-    if (__builtin_cpu_supports("avx2")) i = stage_f32(staged, p, count * 2);
+    if (__builtin_cpu_supports("avx2")) i = stage_f32(staged, p, count * 2, bounds);
 #endif
     for (p += 4*i; i < count * 2; ++i, p += 4) {
         const std::uint32_t bits = std::uint32_t{p[0]} | (std::uint32_t{p[1]} << 8) |
@@ -1244,19 +1405,44 @@ int l_set_positions_f32(lua_State* L) {
             return luaL_error(L, "set_positions_f32: entry %d must be finite", static_cast<int>(i + 1));
         }
         std::memcpy(staged + i, &bits, sizeof(bits));
+        if (i % 2) bounds.include(staged[i-1], staged[i]);
     }
-    batch->commit(first, static_cast<int>(count), false);
+    batch->commit_positions(first, static_cast<int>(count), bounds);
     return 0;
 }
 
 #if defined(LUA_RAWF32)
+#if defined(WAG_INSTANCE_AVX2)
+[[gnu::target("avx2")]]
+int table_bounds(const float* xy, int n, draw::position_bounds& bounds) {
+    PairExtrema extrema;
+    int i = 0;
+    for (; i + 4 <= n; i += 4) extrema.include(_mm256_loadu_ps(xy + i * 2));
+    extrema.finish(bounds);
+    return i;
+}
+#endif
+
 template<bool regions>
 bool transfer_table(instance_batch& batch, int first, const void* table, int n) {
     constexpr int stride = regions ? 4 : 2;
     int length = n < 0 ? -1 : n * stride;
     float* spare = regions ? batch.spare_regions() : batch.spare_positions();
     if (!lua_rawf32(table, spare, stride, (batch.count - first) * stride, &length)) return false;
-    batch.commit(first, length / stride, regions);
+    if constexpr (regions) {
+        batch.commit_regions(first, length / stride);
+    } else {
+        // The DLL returns only converted pairs and length. Reduce the private
+        // page before publishing it, even if the next draw uses a subrange.
+        const int pairs = length / stride;
+        draw::position_bounds bounds;
+        int i = 0;
+#if defined(WAG_INSTANCE_AVX2)
+        if (__builtin_cpu_supports("avx2")) i = table_bounds(spare, pairs, bounds);
+#endif
+        for (; i < pairs; ++i) bounds.include(spare[2*i], spare[2*i+1]);
+        batch.commit_positions(first, pairs, bounds);
+    }
     return true;
 }
 #endif
@@ -1271,11 +1457,26 @@ int instance_update(lua_State* L) {
     constexpr const char* dense_error = regions ? "expected a dense array of u,v,w,h rectangles"
                                                 : "expected a dense array of x,y pairs";
     if (regions && !ensure_regions(*batch)) return luaL_error(L, "instance region allocation failed");
-    float* staged = regions ? batch->spare_regions() : batch->spare_positions();
     const int requested = lua_isnoneornil(L, 4) ? -1 : batch_index(L, 4, 0, batch->count - first);
 #if defined(LUA_RAWF32)
     if (transfer_table<regions>(*batch, first, lua_topointer(L, 3), requested)) return 0;
 #endif
+    float* staged = regions ? batch->spare_regions() : batch->spare_positions();
+    draw::position_bounds bounds;
+    const auto write = [&](int i, float value) {
+        staged[i] = value;
+        if constexpr (!regions) {
+            // lua_next can deliver the two components in either order.
+            auto& low = i % 2 ? bounds.min_y : bounds.min_x;
+            auto& high = i % 2 ? bounds.max_y : bounds.max_x;
+            low = std::min(low, value);
+            high = std::max(high, value);
+        }
+    };
+    const auto commit = [&](int n) {
+        if constexpr (regions) batch->commit_regions(first, n);
+        else batch->commit_positions(first, n, bounds);
+    };
     if (requested >= 0) {
         const int length = stride * requested;
         for (int i = 0; i < length; ++i) {
@@ -1284,10 +1485,10 @@ int instance_update(lua_State* L) {
             if (lua_type(L, -1) != LUA_TNUMBER || !batch_float(n)) {
                 return luaL_error(L, "%s: entry %d must be a finite float", method, i + 1);
             }
-            staged[i] = static_cast<float>(n);
+            write(i, static_cast<float>(n));
             lua_pop(L, 1);
         }
-        batch->commit(first, requested, regions);
+        commit(requested);
         return 0;
     }
     const std::size_t length = lua_objlen(L, 3);
@@ -1309,7 +1510,7 @@ int instance_update(lua_State* L) {
         if (lua_type(L, -1) != LUA_TNUMBER || !batch_float(n)) {
             first_invalid = std::min(first_invalid, index);
         } else {
-            staged[index - 1] = static_cast<float>(n);
+            write(index - 1, static_cast<float>(n));
         }
         ++seen;
         lua_pop(L, 1);
@@ -1318,7 +1519,7 @@ int instance_update(lua_State* L) {
     if (first_invalid != std::numeric_limits<int>::max()) {
         return luaL_error(L, "%s: entry %d must be a finite float", method, first_invalid);
     }
-    batch->commit(first, static_cast<int>(length / stride), regions);
+    commit(static_cast<int>(length / stride));
     return 0;
 }
 
@@ -1336,10 +1537,9 @@ int instance_draw(lua_State* L) {
     const int first = lua_isnoneornil(L, 4) ? 0 : batch_index(L, 4, 1, batch->count + 1) - 1;
     const int remaining = batch->count - first;
     const int count = lua_isnoneornil(L, 5) ? remaining : batch_index(L, 5, 0, remaining);
-    eng.renderer().draw_instances(batch->image, static_cast<std::int64_t>(layer), z,
-                                  batch->width, batch->height, batch->active_positions() + first * 2,
-                                  static_cast<std::size_t>(count), batch->batch_id, batch->uv_epoch,
-                                  batch->active_regions(), static_cast<std::size_t>(first));
+    eng.renderer().submit_instances(batch->image, static_cast<std::int64_t>(layer), z,
+        batch->width, batch->height, batch->active_positions() + first * 2, static_cast<std::size_t>(count),
+        batch->batch_id, batch->uv_epoch, batch->active_regions(), first, false, &batch->active_bank());
     return 0;
 }
 
@@ -1372,7 +1572,7 @@ bool valid_range(int capacity, double first, double count) {
 }
 
 #if defined(LUA_RAWF32)
-template<int stride>
+template<int stride, bool floating = false>
 int fast_batch_update(void* owner, void* self, const void* a, const void* b,
                       double first, double count, int counted) {
     if (!static_cast<draw_transfer*>(owner)->live_batches.contains(self)) return 0;
@@ -1380,12 +1580,20 @@ int fast_batch_update(void* owner, void* self, const void* a, const void* b,
     if (!valid_range(batch.count, first, count)) return 0;
     const int start = static_cast<int>(first) - 1;
     if constexpr (stride == 0) {
-        const auto x = u32_payload(a), y = u32_payload(b);
+        auto payload = [](const void* ptr) {
+            if constexpr (floating) return f32_payload(ptr);
+            else return u32_payload(ptr);
+        };
+        const auto x = payload(a), y = payload(b);
         if (!counted && x.count != y.count) return 0;
         const int n = counted ? static_cast<int>(count) : x.count;
         if (n > std::min(x.count, y.count) || n > batch.count - start) return 0;
-        write_columns(batch, start, x, y, n);
-        return 1;
+        if constexpr (floating) {
+            return write_f32_columns(batch, start, x, y, n) == 0;
+        } else {
+            write_columns(batch, start, x, y, n);
+            return 1;
+        }
     } else {
         // A cold region allocation belongs to the interpreter. The trace only
         // writes private storage, with no VM callbacks before publication.
@@ -1405,7 +1613,7 @@ extern "C" int wag_fast_instance_draw(wag::engine* eng, draw_transfer* xfer, voi
     const int start = static_cast<int>(first) - 1;
     return eng->renderer().submit_instances(batch->image, static_cast<std::int64_t>(layer), z,
         batch->width, batch->height, batch->active_positions() + start * 2, static_cast<std::size_t>(count),
-        batch->batch_id, batch->uv_epoch, batch->active_regions(), start, true);
+        batch->batch_id, batch->uv_epoch, batch->active_regions(), start, true, &batch->active_bank());
 }
 
 int l_instance_draw(lua_State* L) {
@@ -1422,8 +1630,9 @@ int l_new_instance_batch(lua_State* L) {
     if (image && !engine_of(L).renderer().image_pixel_size(image, texture_w, texture_h)) {
         return luaL_argerror(L, 1, "image handle is no longer valid");
     }
+    // Keep the original userdata capacity limit after moving the two pages out of line.
     constexpr std::size_t bytes_per_instance = 4 * sizeof(float);
-    constexpr int max_count = (std::numeric_limits<int>::max() - sizeof(instance_batch))
+    constexpr int max_count = (std::numeric_limits<int>::max() - offsetof(instance_batch, banks))
                               / bytes_per_instance;
     const int count = batch_index(L, 2, 0, max_count);
     const double width = luaL_checknumber(L, 3);
@@ -1431,12 +1640,14 @@ int l_new_instance_batch(lua_State* L) {
     if (!batch_float(width) || !batch_float(height)) {
         return luaL_error(L, "new_instance_batch dimensions must be finite floats");
     }
-    void* storage = lua_newuserdata(L, sizeof(instance_batch) + count * bytes_per_instance);
+    void* storage = lua_newuserdata(L, sizeof(instance_batch));
     static std::uint64_t next_id = 0;
     auto* batch = new (storage) instance_batch{image, ++next_id, 0, nullptr, count, static_cast<float>(width),
                                                static_cast<float>(height)};
-    new (batch->positions()) float[static_cast<std::size_t>(count) * 4];
-    std::fill_n(batch->positions(), count * 2, 0.0f);
+    batch->banks[0].xy = std::make_shared<float[]>(count * 2);
+    batch->banks[0].bounds = {0, 0, 0, 0};
+    batch->banks[0].bounds_valid = true;
+    batch->banks[1].xy = std::make_shared_for_overwrite<float[]>(count * 2);
     transfer_of(L).live_batches.insert(batch);
     luaL_getmetatable(L, instance_batch_type);
     lua_setmetatable(L, -2);
@@ -3915,7 +4126,7 @@ extern "C" int wag_fast_container_write(void* owner, double raw_h, const void* t
     auto c = *current;
     if (!lua_rawtable_row(table, eng.script().objects().write, &c) ||
         needs_frame_warning(eng, c)) return 0;
-    *eng.containers().get(h) = c;
+    eng.containers().write_container(h, c);
     return 1;
 }
 
@@ -3928,10 +4139,11 @@ extern "C" int wag_fast_container_pose(void* owner, double raw_h, double x, doub
     const auto* current = eng.containers().try_get_const(h);
     if (!current || !batch_float(x) || !batch_float(y) || !batch_float(rot) ||
         needs_frame_warning(eng, *current)) return 0;
-    auto* c = eng.containers().get(h);
-    if (mask & 1) c->x = static_cast<float>(x);
-    if (mask & 2) c->y = static_cast<float>(y);
-    if (mask & 4) c->rot = static_cast<float>(rot);
+    auto c = *current;
+    if (mask & 1) c.x = static_cast<float>(x);
+    if (mask & 2) c.y = static_cast<float>(y);
+    if (mask & 4) c.rot = static_cast<float>(rot);
+    eng.containers().write_container(h, c);
     return 1;
 }
 #endif
@@ -3983,7 +4195,39 @@ int l_container_write(lua_State* L) {
         r.integer(write_field::tex_alpha, c.tex_alpha, 0, 1));
     c.motion = static_cast<std::uint8_t>(r.integer(write_field::motion, c.motion, 0, 255));
     c.visible = r.boolean(write_field::visible, c.visible != 0) ? 1 : 0;
-    *eng.containers().get(h) = c;
+    eng.containers().write_container(h, c);
+    return 0;
+}
+
+int l_container_write_positions_f32(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    const auto x = check_f32_column(L, 2);
+    const auto y = check_f32_column(L, 3);
+    const int count = column_prefix(L, 4, x.count, y.count);
+    auto& pools = engine_of(L).containers();
+    for (int i = 0; i < count; ++i) {
+        lua_rawgeti(L, 1, i + 1);
+        lua_Integer raw;
+        if (lua_type(L, -1) != LUA_TNUMBER || !exact_handle(lua_tonumber(L, -1), raw))
+            return luaL_error(L, "write_positions_f32[%d].handle: expected an exact handle", i + 1);
+        lua_pop(L, 1);
+        const auto failure = pools.probe(static_cast<handle>(raw));
+        if (failure != handle_failure::none)
+            return luaL_error(L, "write_positions_f32[%d].handle: %s", i + 1, handle_failure_name(failure));
+        if (!std::isfinite(x.values[i]) || !std::isfinite(y.values[i]))
+            return luaL_error(L, "write_positions_f32[%d].%s: expected a finite float", i + 1,
+                              std::isfinite(x.values[i]) ? "y" : "x");
+    }
+    // Raw reads cannot call Lua between validation and the group-aware writes.
+    for (int i = 0; i < count; ++i) {
+        lua_rawgeti(L, 1, i + 1);
+        const auto h = static_cast<handle>(lua_tonumber(L, -1));
+        lua_pop(L, 1);
+        auto c = *pools.try_get_const(h);
+        c.x = x.values[i];
+        c.y = y.values[i];
+        pools.write_container(h, c);
+    }
     return 0;
 }
 
@@ -4031,9 +4275,11 @@ int l_container_write_positions(lua_State* L) {
     // lookups cannot allocate, run Lua or yield, so the checked rows stay valid.
     for (int row = 1; row <= count; ++row) {
         push_row(row);
-        auto* c = pools.try_get(static_cast<handle>(lua_tonumber(L, -3)));
-        c->x = static_cast<float>(lua_tonumber(L, -2));
-        c->y = static_cast<float>(lua_tonumber(L, -1));
+        const auto h = static_cast<handle>(lua_tonumber(L, -3));
+        auto c = *pools.try_get_const(h);
+        c.x = static_cast<float>(lua_tonumber(L, -2));
+        c.y = static_cast<float>(lua_tonumber(L, -1));
+        pools.write_container(h, c);
         lua_pop(L, 3);
     }
     return 0;
@@ -4111,23 +4357,25 @@ extern "C" double* wag_ffi_container_write_batch_grow(wag::engine* eng, int need
 }
 
 inline void commit_batch_row(wag::container::container_pool_set& pools, const double* r) noexcept {
-    auto* c = pools.try_get(static_cast<handle>(r[0]));
-    c->x = static_cast<decltype(c->x)>(r[1]);
-    c->y = static_cast<decltype(c->y)>(r[2]);
-    c->vx = static_cast<decltype(c->vx)>(r[3]);
-    c->vy = static_cast<decltype(c->vy)>(r[4]);
-    c->rot = static_cast<decltype(c->rot)>(r[5]);
-    c->sx = static_cast<decltype(c->sx)>(r[6]);
-    c->sy = static_cast<decltype(c->sy)>(r[7]);
-    c->z = static_cast<decltype(c->z)>(r[8]);
-    c->rgba = static_cast<decltype(c->rgba)>(r[9]);
-    c->frame = static_cast<decltype(c->frame)>(r[10]);
-    c->blend = static_cast<decltype(c->blend)>(r[11]);
-    c->motion = static_cast<decltype(c->motion)>(r[12]);
-    c->visible = static_cast<decltype(c->visible)>(r[13]);
-    c->layer = static_cast<decltype(c->layer)>(r[14]);
-    c->vcolor = static_cast<decltype(c->vcolor)>(r[15]);
-    c->tex_alpha = static_cast<decltype(c->tex_alpha)>(r[16]);
+    const auto h = static_cast<handle>(r[0]);
+    auto c = *pools.try_get_const(h);
+    c.x = static_cast<decltype(c.x)>(r[1]);
+    c.y = static_cast<decltype(c.y)>(r[2]);
+    c.vx = static_cast<decltype(c.vx)>(r[3]);
+    c.vy = static_cast<decltype(c.vy)>(r[4]);
+    c.rot = static_cast<decltype(c.rot)>(r[5]);
+    c.sx = static_cast<decltype(c.sx)>(r[6]);
+    c.sy = static_cast<decltype(c.sy)>(r[7]);
+    c.z = static_cast<decltype(c.z)>(r[8]);
+    c.rgba = static_cast<decltype(c.rgba)>(r[9]);
+    c.frame = static_cast<decltype(c.frame)>(r[10]);
+    c.blend = static_cast<decltype(c.blend)>(r[11]);
+    c.motion = static_cast<decltype(c.motion)>(r[12]);
+    c.visible = static_cast<decltype(c.visible)>(r[13]);
+    c.layer = static_cast<decltype(c.layer)>(r[14]);
+    c.vcolor = static_cast<decltype(c.vcolor)>(r[15]);
+    c.tex_alpha = static_cast<decltype(c.tex_alpha)>(r[16]);
+    pools.write_container(h, c);
 }
 
 extern "C" int wag_ffi_container_write_batch_commit(wag::engine* eng, std::uint32_t pool,
@@ -4196,20 +4444,18 @@ extern "C" int try_publish_objects(wag::engine* eng, std::uint32_t pool, int n) 
     // No VM calls between probe and commit. Resolve each handle in list order.
     for (int i = 0; i < n; ++i) {
         const auto& r = rows[i];
-        auto* c = pools.try_get(r.handle);
-#if __has_cpp_attribute(assume)
-        [[assume(c != nullptr)]];
-#endif
+        auto c = *pools.try_get_const(r.handle);
         // The common prefix ends immediately before the immutable image id.
         static_assert(offsetof(object_row, z) == offsetof(wag::container::container, img));
-        std::memcpy(&c->layer, &r.layer, offsetof(object_row, z));
-        c->z = r.z;
-        c->frame = r.frame;
-        c->blend = r.blend;
-        c->visible = r.visible;
-        c->motion = r.motion;
-        c->vcolor = r.vcolor;
-        c->tex_alpha = r.tex_alpha;
+        std::memcpy(&c.layer, &r.layer, offsetof(object_row, z));
+        c.z = r.z;
+        c.frame = r.frame;
+        c.blend = r.blend;
+        c.visible = r.visible;
+        c.motion = r.motion;
+        c.vcolor = r.vcolor;
+        c.tex_alpha = r.tex_alpha;
+        pools.write_container(r.handle, c);
     }
     return 1;
 }
@@ -4628,6 +4874,29 @@ int l_container_replace(lua_State* L) {
 // 【回调】cb 收到一个扁平数组 [a1,b1,a2,b2,…]（的批量报告）；
 // "删不删/掉不掉血"由脚本决定，引擎不处置。
 // -----------------------------------------------------------------------------
+void register_collision(lua_State* L, engine& eng, collision_request request) {
+    auto& requests = eng.collision_requests();
+    if (!requests.empty() && !eng.collision_dispatching()) {
+        const int last = requests.back().callback_ref;
+        lua_rawgeti(L, LUA_REGISTRYINDEX, last);
+        const bool same = lua_rawequal(L, 3, -1);
+        lua_pop(L, 1);
+        if (same) {
+            request.callback_ref = last;
+            request.owns_callback_ref = false;
+            requests.push_back(request);
+            return;
+        }
+    }
+    // 先留好槽位，避免扩容失败遗失 ref，或 luaL_ref 报错留下半条请求。
+    if (requests.size() == requests.capacity()) {
+        requests.reserve(requests.size() * 2 + 1);
+    }
+    lua_pushvalue(L, 3);
+    request.callback_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    requests.push_back(request);
+}
+
 int l_collide_check(lua_State* L) {
     auto& eng = engine_of(L);
     const lua_Integer ga = luaL_checkinteger(L, 1);
@@ -4646,11 +4915,9 @@ int l_collide_check(lua_State* L) {
             return 0;
         }
     }
-    lua_pushvalue(L, 3);
-    const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    eng.collision_requests().push_back(collision_request{
+    register_collision(L, eng, {
         collision_request::kind::pair, static_cast<std::uint8_t>(ga),
-        static_cast<std::uint8_t>(gb), 0, ref});
+        static_cast<std::uint8_t>(gb)});
     return 0;
 }
 
@@ -4680,18 +4947,23 @@ int l_collide_check_one(lua_State* L) {
         wag::log::record("交界", "check_one 拒绝了 collides=false 的容器", std::to_string(h));
         wag::fail_boundary(e); // E8 之后会抛
     }
-    for (const auto& r : eng.collision_requests()) {
-        if (r.k == collision_request::kind::one && r.handle == h &&
-            r.group_b == gb) {
-            wag::fail_script("同一帧重复声明同一容器/组对");
-            return 0;
+    auto x = h ^ (static_cast<std::uint64_t>(gb) * 0x9e3779b97f4a7c15ULL);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    const auto mask = (1ULL << (x & 63)) | (1ULL << ((x >> 6) & 63));
+    auto& bloom = eng.collision_one_bloom();
+    if ((bloom & mask) == mask) {
+        for (const auto& r : eng.collision_requests()) {
+            if (r.k == collision_request::kind::one && r.handle == h && r.group_b == gb) {
+                wag::fail_script("同一帧重复声明同一容器/组对");
+                return 0;
+            }
         }
     }
-    lua_pushvalue(L, 3);
-    const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    eng.collision_requests().push_back(collision_request{
-        collision_request::kind::one, 0, static_cast<std::uint8_t>(gb),
-        static_cast<std::uint64_t>(h), ref});
+    register_collision(L, eng, {
+        collision_request::kind::one, 0, static_cast<std::uint8_t>(gb), h});
+    bloom |= mask;
     return 0;
 }
 
@@ -5326,6 +5598,7 @@ void register_primitives(state& st, wag::engine& eng) {
         ffi_index = lua_gettop(L) - 1;
     }
     register_u32(L, ffi_index);
+    register_f32(L, ffi_index);
 
     lua_createtable(L, 0, 0);
     lua_pushcclosure(L, (l_engine_pause), 0); lua_setfield(L, -2, "pause");
@@ -5555,12 +5828,16 @@ return glyphs,draw
 #if defined(LUA_RAWF32)
     lua_pushbatchffi(L, l_set_positions_u32, fast_batch_update<0>, &st.transfers(), instance_batch_type, column_type);
     lua_setfield(L, -2, "set_positions_u32");
+    lua_pushbatchffi(L, l_set_positions_f32_col, fast_batch_update<0, true>,
+                     &st.transfers(), instance_batch_type, f32_column_type);
+    lua_setfield(L, -2, "set_positions_f32_col");
     lua_pushbatchffi(L, instance_update<false>, fast_batch_update<2>, &st.transfers(), instance_batch_type, nullptr);
     lua_setfield(L, -2, "set_positions");
     lua_pushbatchffi(L, instance_update<true>, fast_batch_update<4>, &st.transfers(), instance_batch_type, nullptr);
     lua_setfield(L, -2, "set_regions");
 #else
     WAG_SET_FN(L, set_positions_u32);
+    WAG_SET_FN(L, set_positions_f32_col);
     lua_pushcfunction(L, instance_update<false>); lua_setfield(L, -2, "set_positions");
     lua_pushcfunction(L, instance_update<true>); lua_setfield(L, -2, "set_regions");
 #endif
@@ -5729,6 +6006,7 @@ end
 #endif
     lua_setfield(L, -2, "write");
     WAG_SET_FN_AS(L, container_write_positions, "write_positions");
+    WAG_SET_FN_AS(L, container_write_positions_f32, "write_positions_f32");
 #if defined(LUA_CONTAINER)
     lua_pushcontainer(L, &kill, 0);
 #else

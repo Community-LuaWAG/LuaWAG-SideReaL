@@ -35,6 +35,7 @@
 #include "platform/window.hpp"
 #include "script/hook.hpp"
 #include "script/collide_hook.hpp"
+#include "script/f32_pool.hpp"
 #include "script/state.hpp"
 
 // 【开发期工具接缝】本文件**只认识这一个头**，不认识 trace.hpp / img_probe.hpp。
@@ -568,6 +569,7 @@ void frame_pipeline::stage_frame_begin(engine& eng) {
  // · 暂停不推进逻辑时间
  // · 全帧（含所有钩子）读到一致的帧号
     if (fs.mode == frame_mode::normal) {
+        wag::script::f32_pool::on_frame_begin();
         ++fs.frame_count;
     }
 

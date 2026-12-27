@@ -105,6 +105,7 @@ struct collision_request {
     std::uint8_t group_b = 0;
     std::uint64_t handle = 0;   ///< 仅 check_one 用
     int callback_ref = -1;      ///< Lua registry 引用
+    bool owns_callback_ref = true;
 };
 
 /// 上一次 run_collisions 的统计（只读；wag.collide.stats() 用）。
@@ -584,6 +585,8 @@ public:
     //    由 script::run_collisions 统一执行；Pause 分支丢弃。
     // -------------------------------------------------------------------------
     [[nodiscard]] std::vector<collision_request>& collision_requests() noexcept;
+    [[nodiscard]] std::uint64_t& collision_one_bloom() noexcept { return col_one_bloom_; }
+    [[nodiscard]] bool& collision_dispatching() noexcept { return col_dispatching_; }
 
     /// 碰撞世界（懒创建；cell_size = 32）。
     [[nodiscard]] container::collision_world& collision_world_ref();
@@ -660,6 +663,9 @@ public:
 
 private:
     friend struct time::frame_pipeline;
+
+    std::uint64_t col_one_bloom_ = 0;
+    bool col_dispatching_ = false;
 
     /// 开/关绘制相位门，并同时设定当前阶段（帧结构在阶段 7/9 边界调用）。
     void set_draw_phase(bool allowed, render_stage stage) noexcept;

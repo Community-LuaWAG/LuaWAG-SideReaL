@@ -1,0 +1,17 @@
+cell,reference_arm,candidate_arm,metric,ref_median,cand_median,ref_noise_p90,cand_noise_p90,noise_p90,median_pair_ratio,median_pair_delta,raw_below_one,below_one_pairs,above_one_pairs,within_105_pairs,within_110_pairs,above_110_pairs,conservative_sign_p,budget_verdict,direction_verdict,perf_verdict
+typed_vs_table,T,B,late_private_median_bytes,114860032,102932480,2552/2531,25336/25097,25336/25097,175108091/195444055,-11935744,6,6,0,6,6,0,1/32,within_110,significantly_lower,lead
+typed_vs_table,T,B,late_ws_median_bytes,93736960,90400768,22895/22869,22070/22023,22070/22023,202152481/209736448,-3389440,6,6,0,6,6,0,1/32,within_110,significantly_lower,lead
+typed_vs_table,T,B,lifetime_peak_commit_bytes,126474240,123885568,30981/30664,30415/30061,30415/30061,234967705/240566112,-2957312,6,6,0,6,6,0,1/32,within_110,significantly_lower,lead
+typed_vs_table,T,B,lifetime_peak_ws_bytes,94789632,91965440,23155/23128,22487/22431,22487/22431,345392253/356139830,-2856960,6,6,0,6,6,0,1/32,within_110,significantly_lower,lead
+typed_vs_table,T,B,whole_p50_ms,6521/20000,17/80,3249/3191,549/533,549/533,3460826/5305157,-571/5000,6,6,0,6,6,0,1/32,within_110,significantly_lower,lead
+typed_vs_table,T,B,whole_p95_ms,11891/20000,2167/5000,6107/5254,4401/3676,4401/3676,5740833/7896928,-651/4000,6,6,0,6,6,0,1/32,unresolved_high_noise,significantly_lower,lead
+typed_vs_table,T,B,whole_p99_ms,21251/20000,16817/20000,10009/8309,8219/6614,8219/6614,12336899/15772992,-613/2500,6,4,0,6,6,0,11/16,unresolved_high_noise,unresolved,within_105
+typed_vs_table,T,B,cpu_us_per_frame,4469707109375/13137062292,3245150390625/14208146156,23835376/22967667,12175052/11544005,12175052/11544005,29348235216296659/43115173628082084,-1720635260550220815625/15750326704475792796,6,6,0,6,6,0,1/32,within_110,significantly_lower,lead
+typed_vs_packed,A,B,late_private_median_bytes,117153792,103483392,19059/16180,25291/24984,19059/16180,207529733/234592540,-13539328,6,0,0,5,5,0,1,unresolved_high_noise,unresolved,within_105
+typed_vs_packed,A,B,late_ws_median_bytes,93902848,90451968,2291/2058,7365/7342,2291/2058,506148859/525577794,-3471360,6,0,0,0,6,0,1,unresolved_high_noise,unresolved,unresolved
+typed_vs_packed,A,B,lifetime_peak_commit_bytes,132505600,123684864,32596/32239,30215/29927,32596/32239,40518588/43398653,-8771584,6,6,0,6,6,0,1/32,within_110,significantly_lower,lead
+typed_vs_packed,A,B,lifetime_peak_ws_bytes,98050048,91996160,23909/21403,3215/3202,23909/21403,538511038/573746013,-6025216,6,0,0,5,6,0,1,unresolved_high_noise,unresolved,within_105
+typed_vs_packed,A,B,whole_p50_ms,1749/5000,837/4000,447/374,2087/2064,447/374,14287065/24156796,-1421/10000,6,6,0,6,6,0,1/32,unresolved_high_noise,significantly_lower,lead
+typed_vs_packed,A,B,whole_p95_ms,12657/20000,8399/20000,6538/5475,4236/4009,6538/5475,2843663/4355040,-87/400,6,6,0,6,6,0,1/32,unresolved_high_noise,significantly_lower,lead
+typed_vs_packed,A,B,whole_p99_ms,10117/10000,2037/2500,10723/8105,8185/7771,10723/8105,10488199/13084680,-2031/10000,6,0,0,2,6,0,1,unresolved_high_noise,unresolved,unresolved
+typed_vs_packed,A,B,cpu_us_per_frame,1487477234375/3762904544,3277675015625/14719530618,98459406/79963751,107133/104321,98459406/79963751,156814149355769/277497689368680,-4780694242455095546875/27694094324009664096,6,6,0,6,6,0,1/32,unresolved_high_noise,significantly_lower,lead

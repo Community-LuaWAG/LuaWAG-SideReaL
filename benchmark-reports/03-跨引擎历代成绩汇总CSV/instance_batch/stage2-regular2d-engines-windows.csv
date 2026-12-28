@@ -1,0 +1,19 @@
+case,opponent,metric,side_ms,opponent_ms,side_noise_p90,opponent_noise_p90,noise,raw_wins,wins,budget_105,budget_125,verdict,workload_limit
+tile-scroll,Godot,p50_ms,0.21825,0.423,1.1847098214285714,1.0884955752212389,1.1847098214285714,6,6,6,6,lead,
+tile-scroll,Godot,p95_ms,0.75765,0.7575,1.2212006489994591,1.1595628415300547,1.2212006489994591,3,3,3,3,undetermined,
+tile-scroll,Godot,p99_ms,1.01595,1.119,1.4084,1.6257510729613733,1.6257510729613733,3,0,0,1,undetermined,
+atlas,Godot,p50_ms,0.233,0.72875,1.1767889356584487,1.0889341479972845,1.1767889356584487,6,6,6,6,lead,
+atlas,Godot,p95_ms,0.69865,1.1245,1.140280847409104,1.3472636815920398,1.3472636815920398,6,3,3,6,undetermined,
+atlas,Godot,p99_ms,0.9773,1.478,1.0799897558477036,1.5544401544401545,1.5544401544401545,6,3,3,5,undetermined,
+atlas,Unity,p50_ms,0.18345,0.121325,1.0954535660418014,1.1397849462365592,1.1397849462365592,0,0,0,0,descriptive only,Unity initializes atlas UVs once and updates mesh positions; SideReaL submits regions per frame.
+atlas,Unity,p95_ms,0.4135,0.2789,1.2036758059656523,1.767401392111369,1.767401392111369,3,2,2,2,descriptive only,Unity initializes atlas UVs once and updates mesh positions; SideReaL submits regions per frame.
+atlas,Unity,p99_ms,0.7512,1.6849,1.3440999138673557,1.3122689266822138,1.3440999138673557,6,6,6,6,descriptive only,Unity initializes atlas UVs once and updates mesh positions; SideReaL submits regions per frame.
+replay-churn,Godot,p50_ms,0.274475,0.49275,1.1231544832553115,1.1798715203426124,1.1798715203426124,6,6,6,6,descriptive only,Native object lifetimes and post-sampling replay differ: recorded prefix vs native replay with continuation.
+replay-churn,Godot,p95_ms,0.61924995,0.9265,1.3473075533068306,1.201348747591522,1.3473075533068306,6,6,6,6,descriptive only,Native object lifetimes and post-sampling replay differ: recorded prefix vs native replay with continuation.
+replay-churn,Godot,p99_ms,0.9371,1.338,1.3317897661495717,1.2189723320158103,1.3317897661495717,6,5,5,6,descriptive only,Native object lifetimes and post-sampling replay differ: recorded prefix vs native replay with continuation.
+replay-churn,Unity,p50_ms,0.200475,0.249225,1.2608100711548988,1.1459518599562364,1.2608100711548988,4,3,4,4,descriptive only,Native object lifetimes and post-sampling replay differ: recorded prefix vs native replay with continuation.
+replay-churn,Unity,p95_ms,0.46815,1.30335,1.3488630061009428,1.3274403718661891,1.3488630061009428,6,6,6,6,descriptive only,Native object lifetimes and post-sampling replay differ: recorded prefix vs native replay with continuation.
+replay-churn,Unity,p99_ms,0.72915,1.53025,1.1292553973094477,1.3651070763500932,1.3651070763500932,6,6,6,6,descriptive only,Native object lifetimes and post-sampling replay differ: recorded prefix vs native replay with continuation.
+mixed-matched-alpha,Godot,p50_ms,0.22615,1.05725,1.1040172166427547,1.055019305019305,1.1040172166427547,6,6,6,6,lead,
+mixed-matched-alpha,Godot,p95_ms,0.41225,1.3715,1.2934458788480636,1.2260061919504643,1.2934458788480636,6,6,6,6,lead,
+mixed-matched-alpha,Godot,p99_ms,0.711,1.726,1.1579265528184979,1.3276762402088773,1.3276762402088773,6,5,5,6,lead,

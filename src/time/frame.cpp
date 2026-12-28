@@ -143,6 +143,7 @@ const char* stage_name(stage s) noexcept {
 // 驱动
 // =============================================================================
 
+template<bool D3D>
 void frame_pipeline::run_one_frame(engine& eng) {
  // 【热重载闸门】：事务期间帧管线不得推进。
  // 正常情况下重载是同步事务，不会走到这里；这里是防止第二个入口/
@@ -237,6 +238,9 @@ void frame_pipeline::run_one_frame(engine& eng) {
  // 阶段 7~10 属于渲染管线。
     if (!fs.pipeline_asleep) {
         WAG_SEAM_ENTER(render_begin);
+#if defined(WAG_HAVE_D3D11)
+        if constexpr (D3D) eng.renderer().d3d11().wait();
+#endif
         stage_render_begin(eng);
         WAG_SEAM_EXIT(render_begin);
 
@@ -256,7 +260,12 @@ void frame_pipeline::run_one_frame(engine& eng) {
  // 【接缝】end_frame 不是阶段，是阶段 9 之后的帧末 flush ⇒ 用 MARK，不新增阶段。
  // 把它塞进 12 阶段会污染"阶段 = 规格"这条（见 run_one_frame 顶部注释）。
         WAG_SEAM_MARK(0xE0F0u); // "end_frame 的 flush 即将发生"
-        eng.renderer().end_frame();
+#if defined(WAG_HAVE_D3D11)
+        if constexpr (D3D) eng.renderer().d3d11().render(
+            eng.viewport().get_viewport(), fs.geom.pixel_w, fs.geom.pixel_h);
+        else
+#endif
+            eng.renderer().end_frame();
 
  // 快照也在渲染管线内，但**不属于** 12 阶段里可跳过的那一段：
  // 它是阶段 10，仍在 if 内（休眠时跳过是规格）。
@@ -285,7 +294,11 @@ void frame_pipeline::run_one_frame(engine& eng) {
         }
 #endif
         WAG_SEAM_ENTER(present);
-        stage_present(eng);
+#if defined(WAG_HAVE_D3D11)
+        if constexpr (D3D) eng.renderer().d3d11().present();
+        else
+#endif
+            stage_present(eng);
         WAG_SEAM_EXIT(present);
     }
 
@@ -544,6 +557,11 @@ void frame_pipeline::run_one_frame(engine& eng) {
 // =============================================================================
 // 阶段 1：帧开始
 // =============================================================================
+
+template void frame_pipeline::run_one_frame<false>(engine&);
+#if defined(WAG_HAVE_D3D11)
+template void frame_pipeline::run_one_frame<true>(engine&);
+#endif
 
 void frame_pipeline::stage_frame_begin(engine& eng) {
     // 阶段 3 的焦点钩子先于本轮采样，不能借用上轮事件批次。

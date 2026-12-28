@@ -19,7 +19,7 @@ local M = {
 }
 
 function GameInit()
-    M.bg = shader.load("probe_bg", ASSET_DIR .. "/shaders/bg.glsl")
+    M.bg = shader.load_native("probe_bg", ASSET_DIR .. "/shaders/bg")
     wag.light.load_shader(ASSET_DIR .. "/shaders")
     wag.light.exposure(1.0)
     wag.light.occluders.new("probe")

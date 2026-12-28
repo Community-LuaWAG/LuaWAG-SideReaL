@@ -280,7 +280,7 @@ window::~window() {
     destroy();
 }
 
-bool window::create(double w, double h, const char* title) {
+bool window::create(double w, double h, const char* title, bool opengl) {
     if (native_handle_ != nullptr) {
         log::warn("platform", "窗口已创建，重复的 create() 被忽略");
         return false;
@@ -290,15 +290,17 @@ bool window::create(double w, double h, const char* title) {
     // 图形属性必须在创建窗口之前设置 —— 用 OpenGL 时上下文类型与版本要作为
     // 创建属性给出，而不是创建之后另设。这是"上下文由窗口创建并交出"能成立
     // 的原因：唯一能创建它的位置就是这一刻。
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    if (opengl) {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    }
 
     native_handle_ = SDL_CreateWindow(title,
                                       clamp_size(w),
                                       clamp_size(h),
-                                      SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+                                      SDL_WINDOW_RESIZABLE | (opengl ? SDL_WINDOW_OPENGL : 0));
     if (native_handle_ == nullptr) {
         log::warn("platform", "平台窗口创建失败");
         return false;
@@ -306,6 +308,7 @@ bool window::create(double w, double h, const char* title) {
 
     apply_window_icon(as_window(native_handle_));
 
+    if (!opengl) return true;
     ctx_.handle = SDL_GL_CreateContext(as_window(native_handle_));
     if (ctx_.handle == nullptr) {
         SDL_DestroyWindow(as_window(native_handle_));
@@ -323,6 +326,7 @@ bool window::create(double w, double h, const char* title) {
     (void)w;
     (void)h;
     (void)title;
+    (void)opengl;
     log::record("platform", "窗口创建流程（未接 SDL3）");
     return false;
 #endif

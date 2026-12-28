@@ -2,7 +2,7 @@
 // draw/light/pass.cpp —— 光通道主文件（shader / 光图 / 合成）
 //
 // 【它负责什么】
-// · 加载外置 light.vs / light.fs
+// · 加载外置 light.vs / light.fs 或 light.hlsl
 // · 把本帧的光画进 RGBA16F 光图
 // · 加色合成回场景（曝光在合成里）
 // 【它不负责什么】
@@ -116,6 +116,16 @@ bool renderer::light_load_shader(const std::string& dir, std::string& err) {
  // 旧 shader 仍可加载，但它会继续使用自己的固定常量；
  // 要支持自定义 light space，必须一起更新。
 
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_) {
+        const std::string path = dir + "/light.hlsl";
+        std::string source;
+        if (!read_text_file(path, source, err) || !d3d_->load_light_shader(path, source, err))
+            return false;
+        log::record("light", log::format("光 shader 已加载", path));
+        return true;
+    }
+#endif
     std::string vs_src;
     std::string fs_src;
     if (!read_text_file(dir + "/light.vs", vs_src, err) ||
@@ -146,6 +156,52 @@ bool renderer::light_load_shader(const std::string& dir, std::string& err) {
     return true;
 }
 
+void renderer::count_light_fill_() {
+    std::uint64_t fill = 0;
+    for (const light::light& l : lights_) {
+        const double r = (l.radius > 0.0f) ? (static_cast<double>(l.radius) * 0.5)
+                                            : (static_cast<double>(l.width) * 0.5);
+        fill += static_cast<std::uint64_t>(3.141592653589793 * r * r);
+    }
+    frame_fill_px_ += fill;
+    if (lights_.size() > frame_lights_max_) {
+        frame_lights_max_ = static_cast<std::uint32_t>(lights_.size());
+    }
+    {
+        const double ratio = light_fill_ratio_();
+        if (ratio > 32.0 && !warned_fill_) {
+            warned_fill_ = true;
+            new_over_fill_ = true;
+            log::warn("light", log::format("光图填充超过 32×",
+                                   "fill=" + std::to_string(ratio)));
+        }
+    }
+}
+
+void renderer::pack_lights_() {
+    auto& data = light_vertices_;
+    data.clear();
+    data.reserve(lights_.size() * 14);
+    for (const light::light& l : lights_) {
+        const float r = (l.radius > 0.0f) ? l.radius
+                                          : ((l.width > 0.0f) ? l.width : 1.0f);
+        data.push_back(l.x);
+        data.push_back(l.y);
+        data.push_back(r * 2.0f);
+        data.push_back(r * 2.0f);
+        data.push_back(static_cast<float>((l.color >> 16) & 0xFF) / 255.0f);
+        data.push_back(static_cast<float>((l.color >> 8) & 0xFF) / 255.0f);
+        data.push_back(static_cast<float>(l.color & 0xFF) / 255.0f);
+        data.push_back(static_cast<float>((l.color >> 24) & 0xFF) / 255.0f);
+        data.push_back(l.intensity);
+        data.push_back(l.angle);
+        data.push_back(l.spread);
+        data.push_back(l.softness);
+        data.push_back(l.falloff);
+        data.push_back((l.r == light::reach::self_only) ? 10.0f : 0.0f);
+    }
+}
+
 void renderer::render_light_pass_() {
     if (lights_.empty()) {
         return;
@@ -173,25 +229,7 @@ void renderer::render_light_pass_() {
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    std::uint64_t fill = 0;
-    for (const light::light& l : lights_) {
-        const double r = (l.radius > 0.0f) ? (static_cast<double>(l.radius) * 0.5)
-                                            : (static_cast<double>(l.width) * 0.5);
-        fill += static_cast<std::uint64_t>(3.141592653589793 * r * r);
-    }
-    frame_fill_px_ += fill;
-    if (lights_.size() > frame_lights_max_) {
-        frame_lights_max_ = static_cast<std::uint32_t>(lights_.size());
-    }
-    {
-        const double ratio = light_fill_ratio_();
-        if (ratio > 32.0 && !warned_fill_) {
-            warned_fill_ = true;
-            new_over_fill_ = true;
-            log::warn("light", log::format("光图填充超过 32×",
-                                   "fill=" + std::to_string(ratio)));
-        }
-    }
+    count_light_fill_();
 
     if (!g_light.inst_ready) {
         gl_api::gen_vertex_arrays(1, &g_light.vao);
@@ -228,28 +266,8 @@ void renderer::render_light_pass_() {
         g_light.inst_ready = true;
     }
 
-    auto& data = light_vertices_;
-    data.clear();
-    data.reserve(lights_.size() * 14);
-    for (const light::light& l : lights_) {
-        const float r = (l.radius > 0.0f) ? l.radius
-                                          : ((l.width > 0.0f) ? l.width : 1.0f);
-        data.push_back(l.x);
-        data.push_back(l.y);
-        data.push_back(r * 2.0f);
-        data.push_back(r * 2.0f);
-        data.push_back(static_cast<float>((l.color >> 16) & 0xFF) / 255.0f);
-        data.push_back(static_cast<float>((l.color >> 8) & 0xFF) / 255.0f);
-        data.push_back(static_cast<float>(l.color & 0xFF) / 255.0f);
-        data.push_back(static_cast<float>((l.color >> 24) & 0xFF) / 255.0f);
-        data.push_back(l.intensity);
-        data.push_back(l.angle);
-        data.push_back(l.spread);
-        data.push_back(l.softness);
-        data.push_back(l.falloff);
-        data.push_back((l.r == light::reach::self_only) ? 10.0f : 0.0f);
-    }
-
+    pack_lights_();
+    const auto& data = light_vertices_;
     gl_api::bind_vertex_array(g_light.vao);
     gl_api::bind_buffer(gl_api::array_buffer, g_light.inst);
     gl_api::buffer_data(gl_api::array_buffer,

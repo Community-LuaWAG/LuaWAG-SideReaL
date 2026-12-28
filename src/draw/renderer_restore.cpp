@@ -63,86 +63,67 @@ std::uint64_t renderer::create_image_from_rgba(const char* name, int w, int h,
     }
 
  // ---- ① 槽位（同族同名 ⇒ 覆盖 = 同槽位 + 代数 +1）----
-    std::uint32_t slot = 0;
+    const auto slot = image_load_slot_(name, nullptr);
+    gl_api::uint_t tex = 0;
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_) {
+        char detail[4096]{};
+        tex = d3d_->texture(w, h, static_cast<std::uint32_t>(w) * 4u, rgba, detail, true);
+        if (!tex) {
+            error_value e;
+            e.cls = error_class::resource_failure;
+            e.where = "create_image_from_rgba";
+            e.got = detail;
+            e.resource_name = name;
+            fail_boundary(e);
+        }
+    } else
+#endif
     {
-        const auto it = image_by_name_.find(name);
-        if (it != image_by_name_.end()) {
-            slot = it->second;
-            unload_image_slot_(slot);
-            image_free_.pop_back();
-        } else if (!image_free_.empty()) {
-            slot = image_free_.back();
-            image_free_.pop_back();
-        } else {
-            if (images_.size() >= image_family_capacity) {
-                error_value e;
-                e.cls = error_class::resource_failure;
-                e.where = "create_image_from_rgba 的图片槽位";
-                e.got = "图片族的槽位已满";
-                e.want = "先卸载一些图片（容量见 image_family_capacity）";
-                fail_boundary(e);
-            }
-            slot = static_cast<std::uint32_t>(images_.size());
-            images_.push_back(image_slot{});
+        while (gl_api::get_error() != gl_api::no_error) {
+        }
+        gl_api::gen_textures(1, &tex);
+        if (tex == 0) {
+            error_value e;
+            e.cls = error_class::resource_failure;
+            e.where = "create_image_from_rgba 的纹理创建";
+            e.got = "glGenTextures 返回 0";
+            e.want = "一个可用的纹理名（显存/驱动正常）";
+            fail_boundary(e);
+        }
+        gl_api::bind_texture(GL_TEXTURE_2D, tex);
+        gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                                static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
+        gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                                static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
+        gl_api::tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, rgba);
+        gl_api::bind_texture(GL_TEXTURE_2D, 0);
+
+        const gl_api::enum_t upload_err = gl_api::get_error();
+        if (upload_err != gl_api::no_error) {
+            gl_api::delete_textures(1, &tex);
+            char got_buf[64];
+            std::snprintf(got_buf, sizeof(got_buf), "GL error 0x%X",
+                          static_cast<unsigned>(upload_err));
+            error_value e;
+            e.cls = error_class::resource_failure;
+            e.where = "create_image_from_rgba 的纹理上传";
+            e.got = got_buf;
+            e.want = "glTexImage2D 成功（显存/驱动正常）";
+            e.sentence = "图集页纹理上传失败（常见原因是显存不足）";
+            fail_boundary(e);
         }
     }
 
- // ---- ② 纹理（RGBA8、linear、clamp）----
-    while (gl_api::get_error() != gl_api::no_error) {
-    }
-    gl_api::uint_t tex = 0;
-    gl_api::gen_textures(1, &tex);
-    if (tex == 0) {
-        error_value e;
-        e.cls = error_class::resource_failure;
-        e.where = "create_image_from_rgba 的纹理创建";
-        e.got = "glGenTextures 返回 0";
-        e.want = "一个可用的纹理名（显存/驱动正常）";
-        fail_boundary(e);
-    }
-    gl_api::bind_texture(GL_TEXTURE_2D, tex);
-    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
-                            static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
-    gl_api::tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
-                            static_cast<gl_api::int_t>(gl_api::clamp_to_edge));
-    gl_api::tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
-                         GL_UNSIGNED_BYTE, rgba);
-    gl_api::bind_texture(GL_TEXTURE_2D, 0);
-
-    const gl_api::enum_t upload_err = gl_api::get_error();
-    if (upload_err != gl_api::no_error) {
-        gl_api::delete_textures(1, &tex);
-        char got_buf[64];
-        std::snprintf(got_buf, sizeof(got_buf), "GL error 0x%X",
-                      static_cast<unsigned>(upload_err));
-        error_value e;
-        e.cls = error_class::resource_failure;
-        e.where = "create_image_from_rgba 的纹理上传";
-        e.got = got_buf;
-        e.want = "glTexImage2D 成功（显存/驱动正常）";
-        e.sentence = "图集页纹理上传失败（常见原因是显存不足）";
-        fail_boundary(e);
-    }
-
  // ---- ③ 落槽 ----
-    image_slot& s = images_[slot];
- // 【 / 】复用槽位：先清掉上一张图的帧表与锚点。
-    s.frames.clear();
-    s.ax = 0.0f;
-    s.ay = 0.0f;
-    s.tex = tex;
-    s.set_extent(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h));
-    s.name = name;
-    if (s.gen == 0) {
-        s.gen = 1;
-    }
-    image_by_name_[name] = slot;
-    warn_if_image_gen_too_high_(name, slot);
-    update_image_watermark_();
-    return (static_cast<std::uint64_t>(s.gen) << 21) |
-           static_cast<std::uint64_t>(slot);
+    image_slot candidate;
+    candidate.name = name;
+    candidate.tex = tex;
+    candidate.set_extent(w, h);
+    return publish_image_(slot, std::move(candidate));
 }
 
 namespace {
@@ -188,7 +169,13 @@ bool renderer::update_image_region(std::uint64_t handle, int x, int y, int w,
     gl_api::uint_t tex = 0;
     double tw = 0.0;
     double th = 0.0;
-    if (!has_context() || !gl_api::loaded() || SDL_GL_GetCurrentContext() != ctx_.handle) {
+    if (!ctx_.is_valid()) {
+#if defined(WAG_HAVE_D3D11)
+        if (d3d_) return d3d_->update(handle, x, y, w, h, rgba);
+#endif
+        return false;
+    }
+    if (!gl_api::loaded() || SDL_GL_GetCurrentContext() != ctx_.handle) {
         return false;
     }
     if (rgba == nullptr || w <= 0 || h <= 0) {

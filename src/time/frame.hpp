@@ -337,6 +337,7 @@ struct frame_pipeline {
  ///
  /// 【它不再"等"】（2026-11-14，见下面的 wait_until_next_due）
  /// 阶段 2 只做节拍记账；**等待与泵事件已经移出本函数**。
+    template<bool D3D = false>
     void run_one_frame(engine& eng);
 
  /// 等到"下一帧应当开始的时刻"，期间**泵窗口事件**（2026-11-14 搬出帧外）。

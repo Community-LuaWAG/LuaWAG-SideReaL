@@ -69,11 +69,8 @@
 
 namespace wag::draw {
 
-namespace {
-
-#if defined(WAG_HAVE_SDL3)
-[[nodiscard]] std::pair<std::uint32_t, std::uint32_t>
-image_array_page_extent(std::uint32_t width, std::uint32_t height) noexcept {
+std::pair<std::uint32_t, std::uint32_t>
+renderer::image_array_page_extent(std::uint32_t width, std::uint32_t height) noexcept {
     if (width == 0 || height == 0 || width > 64 || height > 64) return {0, 0};
     const std::uint32_t side = std::max(width, height);
     // Square packing merges portrait and landscape images while limiting padding to 2x.
@@ -81,6 +78,9 @@ image_array_page_extent(std::uint32_t width, std::uint32_t height) noexcept {
     return {width, height};
 }
 
+namespace {
+
+#if defined(WAG_HAVE_SDL3)
 class scoped_array_texture_binding {
 public:
     scoped_array_texture_binding() {
@@ -650,6 +650,9 @@ renderer::~renderer() {
 }
 
 void renderer::destroy_context() noexcept {
+#if defined(WAG_HAVE_D3D11)
+    d3d_.reset();
+#endif
 #if defined(WAG_HAVE_SDL3)
     if (!ctx_.is_valid()) return;
     if (SDL_GL_GetCurrentContext() == ctx_.handle) {
@@ -709,6 +712,9 @@ bool renderer::adopt_context(platform::gl_context ctx) {
 // =============================================================================
 
 void renderer::reset_for_reload() noexcept {
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_) d3d_->reset();
+#endif
  //：旧 Lua 已经不能再发绘制；把上一代留下的收集队列与粘性状态丢掉。
  // 不做 GPU 操作；下一帧 begin_frame 会重新设 viewport/矩阵。
     clear_draw_items_();
@@ -757,6 +763,9 @@ void renderer::begin_frame(const space::transform& transform,
            "请检查是否有处自己用 window_size × display_scale 推导（见坐标系链条 6.2/清单第 5 条）");
 
     if (!ctx_.is_valid()) {
+#if defined(WAG_HAVE_D3D11)
+        if (d3d_) d3d_->begin(viewport, geom.pixel.w, geom.pixel.h);
+#endif
         return;
     }
 
@@ -1129,6 +1138,10 @@ constexpr const char* kProbeFxFiles[5] = {
 #endif // WAG_HAVE_SDL3（效果探针的常量）
 
 void renderer::set_shader_probe_dir(const std::string& dir) {
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_ && !dir.empty())
+        fail_resource("fx_lake.glsl", dir.c_str(), "GLSL 探针仅支持 GL 3.3", "D3D11 使用 .hlsl");
+#endif
 #if defined(WAG_HAVE_SDL3)
     if (dir == probe_dir_) {
         return;
@@ -1431,31 +1444,39 @@ std::uint32_t renderer::load_shader(std::string_view name, const char* path) {
     if (!bytes) fail_resource(name, path, "load_shader 文件读取失败", SDL_GetError());
 
     shader_log info{};
-    const auto fs = try_compile_stage(gl_api::fragment_shader, static_cast<const char*>(bytes), info);
-    SDL_free(bytes);
-    if (!fs) fail_resource(name, path, "片元着色器编译失败", info);
-
-    const auto vs = try_compile_stage(gl_api::vertex_shader, kCustomShaderVertexSource, info);
-    if (!vs) {
-        gl_api::delete_shader(fs);
-        fail_resource(name, path, "顶点着色器编译失败", info);
-    }
-    const auto prog = try_link_stage(vs, fs, false, info);
-    gl_api::delete_shader(vs);
-    gl_api::delete_shader(fs);
-    if (!prog) fail_resource(name, path, "着色器程序链接失败", info);
-
     custom_shader s;
-    s.program = prog;
-    s.name = name;
-    s.u_pixel_to_ndc = gl_api::get_uniform_location(prog, "u_pixel_to_ndc");
-    s.u_tex_inv_size = gl_api::get_uniform_location(prog, "u_tex_inv_size");
-    s.u_time = gl_api::get_uniform_location(prog, "u_time");
-    s.u_resolution = gl_api::get_uniform_location(prog, "u_resolution");
-    s.u_params = gl_api::get_uniform_location(prog, "u_params");
-    s.u_box = gl_api::get_uniform_location(prog, "u_box");
-    s.u_tex_size = gl_api::get_uniform_location(prog, "u_tex_size");
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_) {
+        s.program = d3d_->shader(path, bytes, fsz, info);
+        SDL_free(bytes);
+        if (!s.program) fail_resource(name, path, "D3D11 HLSL 片元着色器加载失败", info);
+    } else
+#endif
+    {
+        const auto fs = try_compile_stage(gl_api::fragment_shader, static_cast<const char*>(bytes), info);
+        SDL_free(bytes);
+        if (!fs) fail_resource(name, path, "片元着色器编译失败", info);
 
+        const auto vs = try_compile_stage(gl_api::vertex_shader, kCustomShaderVertexSource, info);
+        if (!vs) {
+            gl_api::delete_shader(fs);
+            fail_resource(name, path, "顶点着色器编译失败", info);
+        }
+        const auto prog = try_link_stage(vs, fs, false, info);
+        gl_api::delete_shader(vs);
+        gl_api::delete_shader(fs);
+        if (!prog) fail_resource(name, path, "着色器程序链接失败", info);
+
+        s.program = prog;
+        s.u_pixel_to_ndc = gl_api::get_uniform_location(prog, "u_pixel_to_ndc");
+        s.u_tex_inv_size = gl_api::get_uniform_location(prog, "u_tex_inv_size");
+        s.u_time = gl_api::get_uniform_location(prog, "u_time");
+        s.u_resolution = gl_api::get_uniform_location(prog, "u_resolution");
+        s.u_params = gl_api::get_uniform_location(prog, "u_params");
+        s.u_box = gl_api::get_uniform_location(prog, "u_box");
+        s.u_tex_size = gl_api::get_uniform_location(prog, "u_tex_size");
+    }
+    s.name = name;
     const auto target = replacing ? existing : std::find_if(shaders_.begin(), shaders_.end(),
         [](const custom_shader& entry) { return !entry.program; });
     const auto slot = static_cast<std::uint32_t>(target - shaders_.begin());
@@ -1504,6 +1525,9 @@ void renderer::unload_shader(std::string_view name) {
 // =============================================================================
 
 void renderer::redraw_last_frame(int pixel_w, int pixel_h) {
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_) return d3d_->redraw(pixel_w, pixel_h, true);
+#endif
  // 【先清】万一没有快照，至少是信箱色而不是上一轮残留的垃圾。
     clear_framebuffer(pixel_w, pixel_h);
 #if defined(WAG_HAVE_SDL3)
@@ -1519,6 +1543,9 @@ void renderer::redraw_last_frame(int pixel_w, int pixel_h) {
 }
 
 void renderer::clear_framebuffer(int pixel_w, int pixel_h) {
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_) return d3d_->redraw(pixel_w, pixel_h, false);
+#endif
  // 【它是什么】"第二个渲染入口"，只做一件事：关 scissor、清整屏到信箱色。
  // 主线程判断与呈现（Swap）都由调用方做 —— 那三条约束任何一条都不许省。
  // ⚠️ 它**不碰** transform_ / 帧绘制列表 / 批缓冲 ⇒ 下一帧照旧。
@@ -2427,6 +2454,9 @@ void renderer::ensure_staged_snapshot_(int fb_w, int fb_h) {
 }
 
 void renderer::capture_staged_snapshot() {
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_) return d3d_->capture_snapshot();
+#endif
     if (output_w_ <= 0 || output_h_ <= 0 || !ctx_.is_valid()) {
         return;
     }
@@ -2466,10 +2496,6 @@ void renderer::capture_staged_snapshot() {
 
 void renderer::draw_mesh(std::uint64_t image, std::int64_t layer, double z,
                          const vertex* verts, std::size_t count) {
- // 【拒绝自定义着色器】draw_mesh 逐三角形走世界变换与 UV 钳制，
- // 与着色器的"整帧像素"语义不一致 ⇒ 直接报错，不静默画错（D4）。
-    reject_shader_state_("draw_mesh");
-
  // ---- ⓪ z 必须是有限实数（L3；标量参数，先查它最便宜）----
     if (!std::isfinite(z)) {
         fail_z_not_finite("draw_mesh 的 z", z);
@@ -2545,6 +2571,8 @@ void renderer::draw_mesh(std::uint64_t image, std::int64_t layer, double z,
  // 首版实现直接把顶点 memcpy 进批缓冲（漏了变换），逻辑坐标被当成
  // 窗口像素 ⇒ 三角形画到屏幕外（实测症状：统计里顶点在、屏幕上无）。
  // 修正 = 收集时逐顶点变换（double 域算完才转 float，精度纪律同前）。
+    if (state_.shader_set && state_.shader)
+        return collect_shader_mesh_(verts, count, layer, z, draw_tex);
     const space::transform& tf = transform_;
     const std::size_t triangles = count / 3;
     for (std::size_t ti = 0; ti < triangles; ++ti) {
@@ -2580,13 +2608,29 @@ void renderer::draw_mesh(std::uint64_t image, std::int64_t layer, double z,
         collect_triangles_(tri, 3, layer, z, draw_tex,
                            (tex_w > 0.0) ? (1.0 / tex_w) : 1.0,
                            (tex_h > 0.0) ? (1.0 / tex_h) : 1.0,
-                           0); // draw_mesh 不接受自定义着色器（见函数入口的拒绝）
+                           0);
     }
 }
 
 // =============================================================================
-// 从快照取图（LoadImageFromSnapshot）
+// 自定义着色器网格
 // =============================================================================
+
+void renderer::collect_shader_mesh_(const vertex* verts, std::size_t count, std::int64_t layer,
+                                    double z, gl_api::uint_t texture) {
+    const auto program = resolve_draw_shader_(state_.shader);
+    // 与 draw_vertices 一致，整个网格共用像素坐标和 UV 范围。
+    count -= count % 3;
+    const auto extent = [&](float vertex::*field) {
+        auto [lo, hi] = std::minmax_element(verts, verts + count,
+            [field](const vertex& a, const vertex& b) { return a.*field < b.*field; });
+        const float span = hi->*field - lo->*field;
+        return span > 0 ? 1.0 / span : 1.0;
+    };
+    const double u = extent(&vertex::u), v = extent(&vertex::v);
+    for (std::size_t i = 0; i < count; i += 3)
+        collect_triangles_(verts + i, 3, layer, z, texture, u, v, program);
+}
 
 void renderer::warn_if_image_gen_too_high_(const char* name,
                                            std::uint32_t slot) const {
@@ -3309,6 +3353,25 @@ std::uint64_t renderer::load_image_from_file(const char* name, const char* path)
  // 【2026-11-10 】纹理创建/上传失败 ⇒ 加载时 L3。
  // 不允许"名字已登记、句柄已返回，但纹理是 0/不完整"的半死资源。
  // 先清掉之前遗留的 GL 错误，避免把别的调用的错误算到这次上传头上。
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_) {
+        shader_log detail{};
+        const auto tex = d3d_->texture(px_w, px_h, pitch, rgba->pixels, detail);
+        SDL_DestroySurface(rgba);
+        if (!tex) fail_resource(name, path, "D3D11 图片上传失败", detail);
+        const auto [aw, ah] = image_array_page_extent(px_w, px_h);
+        image_slot candidate;
+        if (aw && !d3d_->group_image(slot, tex, aw, ah, candidate.array_tex,
+                                     candidate.array_layer, detail))
+            fail_resource(name, path, "D3D11 图片数组页准备失败", detail);
+        candidate.name = name;
+        candidate.tex = tex;
+        candidate.array_eligible = aw != 0;
+        candidate.set_extent(px_w, px_h);
+        if (candidate.array_tex) candidate.set_array_extent(aw, ah);
+        return publish_image_(slot, std::move(candidate));
+    }
+#endif
     while (gl_api::get_error() != gl_api::no_error) {
     }
     gl_api::uint_t tex = 0;
@@ -3503,6 +3566,21 @@ std::uint64_t renderer::load_image_from_snapshot(const char* name,
     const int px_h = static_cast<int>(src_y1 - src_y0);
 
     const auto slot = image_load_slot_(name, nullptr);
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_) {
+        shader_log detail{};
+        const auto id = d3d_->crop(static_cast<int>(x0), static_cast<int>(wy_top), px_w, px_h, detail);
+        if (!id) fail_resource(name, nullptr, "D3D11 快照复制失败", detail);
+        image_slot candidate;
+        candidate.name = name;
+        candidate.tex = id;
+        candidate.set_extent(px_w, px_h);
+        const auto handle = publish_image_(slot, std::move(candidate));
+        ++stat_captures_;
+        stat_capture_pixels_ += static_cast<std::uint64_t>(px_w) * px_h;
+        return handle;
+    }
+#endif
     while (gl_api::get_error() != gl_api::no_error) {}
     gl_api::uint_t tex = 0;
     gl_api::gen_textures(1, &tex);
@@ -4567,6 +4645,12 @@ void renderer::draw_frozen_snapshot() {
  // 【强制默认状态】冻结画面必须是"原样照抄"：
  // 若继承脚本设过的雾/混合/顶点色，暂停背景就会被二次着色。
  // ⇒ 临时把状态覆盖归零，收集完立刻还原（脚本的状态栈不受影响）。
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_) {
+        quad[0].v = quad[1].v = 0;
+        quad[2].v = quad[3].v = h;
+    }
+#endif
     const draw_state_override saved = state_;
     state_ = draw_state_override{};
     collect_primitive_(quad, 4, std::numeric_limits<std::int64_t>::min(), 0.0,

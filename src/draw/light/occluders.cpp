@@ -121,15 +121,7 @@ std::size_t renderer::occluder_count() const noexcept {
 // =============================================================================
 
 #if defined(WAG_HAVE_SDL3)
-void renderer::render_occluder_mask_() {
-    const int mw = light::map_width;
-    const int mh = light::map_height;
-    ensure_render_target_(occluder_mask_, mw, mh, false);
-    bind_render_target_(occluder_mask_);
-    glDisable(GL_BLEND);
-    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-
+bool renderer::collect_occluders_() {
     using inst = occluder_instance;
     auto& list = occluder_instances_;
     list.clear();
@@ -140,14 +132,28 @@ void renderer::render_occluder_mask_() {
                                 o.depth});
         });
     }
-    if (list.empty()) {
+    if (list.empty()) return false;
+    std::sort(list.begin(), list.end(),
+              [](const inst& a, const inst& b) { return a.depth > b.depth; });
+    return true;
+}
+
+void renderer::render_occluder_mask_() {
+    const int mw = light::map_width;
+    const int mh = light::map_height;
+    ensure_render_target_(occluder_mask_, mw, mh, false);
+    bind_render_target_(occluder_mask_);
+    glDisable(GL_BLEND);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (!collect_occluders_()) {
         unbind_render_target_();
         glEnable(GL_BLEND);
         return;
     }
-    std::sort(list.begin(), list.end(),
-              [](const inst& a, const inst& b) { return a.depth > b.depth; });
-
+    const auto& list = occluder_instances_;
+    using inst = occluder_instance;
     struct resources {
         gl_api::uint_t vao = 0;
         gl_api::uint_t quad = 0;

@@ -127,6 +127,9 @@ struct command_line {
     ///   `WAG_EXIT_AFTER` 之类的自测全部挂死。
     bool no_focus_pause = false;
     bool lua_jit = false;
+    bool d3d = false;
+    const char* present = nullptr;
+    const char* gpu_error = nullptr;
 
     /// 控制通道的**控制台目录**（`--control=<dir>`）。空 ⇒ 通道关闭（默认）。
     ///
@@ -156,6 +159,15 @@ command_line parse_command_line(int argc, char** argv) {
             out.diagnostics = true;
         } else if (std::strcmp(a, "--no-focus-pause") == 0) {
             out.no_focus_pause = true;
+        } else if (std::strncmp(a, "--gpu-backend=", 14) == 0) {
+            out.d3d = std::strcmp(a + 14, "d3d11") == 0;
+            if (!out.d3d && std::strcmp(a + 14, "gl") != 0)
+                out.gpu_error = "--gpu-backend=gl|d3d11";
+        } else if (std::strncmp(a, "--d3d11-present=", 16) == 0) {
+            out.present = a + 16;
+            if (std::strcmp(out.present, "immediate") && std::strcmp(out.present, "wait1") &&
+                std::strcmp(out.present, "wait2"))
+                out.gpu_error = "--d3d11-present=immediate|wait1|wait2";
         } else if (std::strcmp(a, "--lua-jit") == 0) {
             out.lua_jit = true;
         } else if (std::strcmp(a, "--no-log") == 0) {
@@ -230,6 +242,7 @@ struct drag_tick_state {
     wag::time::frame_pipeline* pipeline = nullptr;
 };
 
+template<bool D3D>
 bool drag_tick(void* user) {
     auto* const state = static_cast<drag_tick_state*>(user);
     if (state == nullptr || state->eng == nullptr || state->pipeline == nullptr) {
@@ -241,7 +254,7 @@ bool drag_tick(void* user) {
     if (!state->pipeline->frame_due()) {
         return false;
     }
-    state->pipeline->run_one_frame(*state->eng);
+    state->pipeline->run_one_frame<D3D>(*state->eng);
     return true;
 }
 
@@ -337,6 +350,11 @@ int main(int argc, char** argv) {
     //    而那些步骤有明确的返回值或明确的报错路径。
     //    ⇒ 于是"启动失败"只可能来自"动作"，不可能来自"构造"。
     // -------------------------------------------------------------------------
+    if (cli.gpu_error) wag::fail_internal(cli.gpu_error);
+    if (cli.present && !cli.d3d) wag::fail_internal("--d3d11-present 需要 --gpu-backend=d3d11");
+#if !defined(WAG_HAVE_D3D11)
+    if (cli.d3d) wag::fail_internal("D3D11 需要 Windows SDL3 构建");
+#endif
     wag::engine eng;
     eng.script().configure_jit(cli.lua_jit);
 
@@ -370,7 +388,8 @@ int main(int argc, char** argv) {
     //    若"引导脚本返回即进入循环"，那么"返回"与"跑完了"是同一个信号,
     //    中途失败也会照进循环 —— 于是"引擎必需"那条规格只在纸面上成立。
     // -------------------------------------------------------------------------
-    wag::boot_sequence(eng);
+    const char* present = cli.present ? cli.present : "immediate";
+    wag::boot_sequence(eng, cli.d3d ? present : nullptr);
     eng.configure_reload(install_root,
                          std::to_string(wag::diagnostics::session_id()));
 
@@ -458,13 +477,13 @@ int main(int argc, char** argv) {
     g_engine_for_exit = &eng;
     wag::set_before_terminate(&call_exit_hook_before_terminate);
 
-    {
+    auto run_loop = [&]<bool D3D>() {
         wag::time::frame_pipeline pipeline;
 
         // 【装拖拽补跑入口】engine 不持有管线（管线是这里的局部对象），
         //   所以用"函数指针 + 状态"把它接过去。拆管线之前必须撤掉它。
         drag_tick_state tick_state{&eng, &pipeline};
-        eng.set_frame_tick(&drag_tick, &tick_state);
+        eng.set_frame_tick(&drag_tick<D3D>, &tick_state);
 
         // 【逐帧】
         //
@@ -487,7 +506,7 @@ int main(int argc, char** argv) {
             //
             // 【首帧没有 due】此时必须照常跑，否则永远起不来。
             if (!pipeline.has_next_due() || pipeline.frame_due()) {
-                pipeline.run_one_frame(eng);
+                pipeline.run_one_frame<D3D>(eng);
             } else {
                 continue;
             }
@@ -509,7 +528,12 @@ int main(int argc, char** argv) {
         //   留着的话，关闭序列期间的任何一次暴露事件都会碰到一个**已析构**的管线
         //   —— 那是典型的 use-after-scope。engine 不拥有管线，所以由这里收尾。
         eng.set_frame_tick(nullptr, nullptr);
-    }
+    };
+#if defined(WAG_HAVE_D3D11)
+    if (cli.d3d) run_loop.operator()<true>();
+    else
+#endif
+        run_loop.operator()<false>();
 
     // -------------------------------------------------------------------------
     //  关闭序列

@@ -236,11 +236,11 @@ end
 -- 引擎初始化回调：加载资源、绑定输入、进入主菜单。
 function GameInit()
     local project_dir = resolve.install_root() .. "/" .. GAME_DIR
-    M.bg = shader.load("seed_bg", project_dir .. "/shaders/bg.glsl")
-    M.map = shader.load("seed_map", project_dir .. "/shaders/map.glsl")
-    M.circle = shader.load("seed_circle", project_dir .. "/shaders/circle.glsl")
-    M.glow = shader.load("seed_glow", project_dir .. "/shaders/glow.glsl")
-    M.rect = shader.load("seed_rect", project_dir .. "/shaders/ui_rect.glsl")
+    M.bg = shader.load_native("seed_bg", project_dir .. "/shaders/bg")
+    M.map = shader.load_native("seed_map", project_dir .. "/shaders/map")
+    M.circle = shader.load_native("seed_circle", project_dir .. "/shaders/circle")
+    M.glow = shader.load_native("seed_glow", project_dir .. "/shaders/glow")
+    M.rect = shader.load_native("seed_rect", project_dir .. "/shaders/ui_rect")
 
     audio.set_dir(GAME_DIR .. "/audio")
     local game_music = audio.load("game.ogg")

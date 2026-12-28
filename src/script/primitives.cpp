@@ -2545,6 +2545,39 @@ int l_draw_vertices(lua_State* L) {
 // 【批次与事务】与 draw_vertices 同一条：校验（含全量有限值）先完整走完
 // 才开始入批 ⇒ 一次调用可能跨多次 flush，但非法数据一笔都不发出。
 // -----------------------------------------------------------------------------
+wag::draw::vertex read_mesh_vertex(lua_State* L, int i, int ordinal) {
+    if (!lua_istable(L, i)) {
+        luaL_error(L, "draw_mesh 的第 %d 个顶点必须是表，got %s",
+                          ordinal + 1, luaL_typename(L, i));
+    }
+    wag::draw::vertex v;
+    v.x = read_vertex_number(L, i, "x", ordinal);
+    v.y = read_vertex_number(L, i, "y", ordinal);
+    v.z = read_vertex_number(L, i, "z", ordinal);
+    v.u = read_vertex_number(L, i, "u", ordinal);
+    v.v = read_vertex_number(L, i, "v", ordinal);
+
+    lua_getfield(L, i, "color");
+    if (!lua_isnumber(L, -1)) {
+        const char* tn = luaL_typename(L, -1);
+        lua_pop(L, 1);
+        luaL_error(
+            L, "draw_mesh 的第 %d 个顶点缺少数字字段 color，got %s",
+            ordinal + 1, tn);
+    }
+    const double raw_color = static_cast<double>(lua_tonumber(L, -1));
+    lua_pop(L, 1);
+    if (!(raw_color >= 0.0 && raw_color <= 4294967295.0)) {
+        luaL_error(
+            L,
+            "draw_mesh 的第 %d 个顶点的 color 超出 ARGB 范围"
+            " [0, 4294967295]，got %g",
+            ordinal + 1, raw_color);
+    }
+    v.color = static_cast<std::uint32_t>(raw_color);
+    return v;
+}
+
 int l_draw_mesh(lua_State* L) {
     auto& eng = engine_of(L);
 
@@ -2587,60 +2620,44 @@ int l_draw_mesh(lua_State* L) {
 
  // ---- ④ 退化输入：不足 3 顶点围不成三角形 ⇒ 静默 ----
     if (count < 3) {
+        // 索引形式 draw_mesh(image, layer, z, vertices, indices) 使用 Lua 的 1 起始下标。
+        if (count == 2 && lua_istable(L, 4) && lua_istable(L, 5) &&
+            lua_objlen(L, 4) != 0) {
+            const auto n = lua_objlen(L, 4);
+            const auto indices = lua_objlen(L, 5);
+            if (n > wag::draw::mesh_vertex_limit || indices > wag::draw::mesh_vertex_limit ||
+                indices % 3 != 0)
+                return luaL_error(L, "draw_mesh 索引网格超出上限或索引数不是 3 的倍数");
+            if (!indices) return 0;
+            auto* vertices = static_cast<wag::draw::vertex*>(
+                lua_newuserdata(L, n * sizeof(wag::draw::vertex)));
+            for (std::size_t k = 0; k < n; ++k) {
+                lua_rawgeti(L, 4, static_cast<int>(k + 1));
+                vertices[k] = read_mesh_vertex(L, lua_gettop(L), static_cast<int>(k));
+                lua_pop(L, 1);
+            }
+            auto* triangles = static_cast<wag::draw::vertex*>(
+                lua_newuserdata(L, indices * sizeof(wag::draw::vertex)));
+            for (std::size_t k = 0; k < indices; ++k) {
+                lua_rawgeti(L, 5, static_cast<int>(k + 1));
+                const double index = lua_tonumber(L, -1);
+                if (lua_type(L, -1) != LUA_TNUMBER || !(index >= 1 && index <= n) ||
+                    index != std::floor(index))
+                    return luaL_error(L, "draw_mesh 第 %d 个索引超出顶点范围或不是整数", static_cast<int>(k + 1));
+                triangles[k] = vertices[static_cast<std::size_t>(index) - 1];
+                lua_pop(L, 1);
+            }
+            eng.renderer().draw_mesh(image, layer, z, triangles, indices);
+        }
         return 0;
     }
 
- // ---- ⑤ 逐表读出（堆上暂存 —— 65535 × 24B ≈ 1.5 MB，不能放栈上）----
- // 【为什么 vector 而不是逐顶点入批】事务边界 = 一次调用：
- // 校验必须扫全量之后才能入批 ⇒ 先暂存、后校验、再分块入批。
- // vector 的 RAII 让中途 luaL_error（longjmp）不泄漏 —— 这是刻意
- // 接受的一处例外（1.5 MB 不能上栈），见 renderer.hpp 的栈纪律注记。
-    std::vector<wag::draw::vertex> verts;
-    verts.reserve(static_cast<std::size_t>(count));
-    for (int i = 4; i <= count + 3; ++i) {
-        if (!lua_istable(L, i)) {
-            return luaL_error(L, "draw_mesh 的第 %d 个顶点必须是表，got %s",
-                              i - 3, luaL_typename(L, i));
-        }
-        wag::draw::vertex v;
-        v.x = read_vertex_number(L, i, "x", i - 4);
-        v.y = read_vertex_number(L, i, "y", i - 4);
-        v.z = read_vertex_number(L, i, "z", i - 4);
-        v.u = read_vertex_number(L, i, "u", i - 4);
-        v.v = read_vertex_number(L, i, "v", i - 4);
-
-        lua_getfield(L, i, "color");
-        if (!lua_isnumber(L, -1)) {
-            const char* tn = luaL_typename(L, -1);
-            lua_pop(L, 1);
-            return static_cast<int>(luaL_error(
-                L, "draw_mesh 的第 %d 个顶点缺少数字字段 color，got %s",
-                i - 3, tn));
-        }
-        const double raw_color = static_cast<double>(lua_tonumber(L, -1));
-        lua_pop(L, 1);
-        if (!(raw_color >= 0.0 && raw_color <= 4294967295.0)) {
-            return luaL_error(
-                L,
-                "draw_mesh 的第 %d 个顶点的 color 超出 ARGB 范围"
-                " [0, 4294967295]，got %g",
-                i - 3, raw_color);
-        }
-        v.color = static_cast<std::uint32_t>(raw_color);
-        verts.push_back(v);
-    }
-
- // ---- ⑥ 整批有限值校验（复用渲染层的实现 —— 校验逻辑只有一份）----
-    wag::draw::vertex_defect d;
-    if (eng.renderer().find_vertex_defect(verts.data(), verts.size(), d)) {
-        return luaL_error(L,
-                          "draw_mesh 第 %d 个顶点的 %c 不是有限值"
-                          "（got = %g）—— 整批不发",
-                          static_cast<int>(d.index) + 1, d.field, d.value);
-    }
-
- // ---- ⑦ 提交（校验全部结束 ⇒ 此后无失败路径；可能跨多次 flush）----
-    eng.renderer().draw_mesh(image, layer, z, verts.data(), verts.size());
+    // luaL_error 可以 longjmp；暂存交给 Lua 回收。
+    auto* verts = static_cast<wag::draw::vertex*>(
+        lua_newuserdata(L, static_cast<std::size_t>(count) * sizeof(wag::draw::vertex)));
+    for (int k = 0; k < count; ++k)
+        verts[k] = read_mesh_vertex(L, k + 4, k);
+    eng.renderer().draw_mesh(image, layer, z, verts, static_cast<std::size_t>(count));
     return 0;
 }
 } // namespace
@@ -2908,6 +2925,15 @@ const char* required_string(lua_State* L, int idx, const char* what,
         return nullptr; // 不可达（luaL_error 是 longjmp），仅为消警告
     }
     return lua_tostring(L, idx);
+}
+
+int l_draw_backend(lua_State* L) {
+#if defined(WAG_HAVE_D3D11)
+    lua_pushstring(L, engine_of(L).renderer().uses_d3d11() ? "d3d11" : "gl");
+#else
+    lua_pushliteral(L, "gl");
+#endif
+    return 1;
 }
 
 /// wag.draw.load_shader(name, path) -> handle
@@ -5440,10 +5466,11 @@ int l_light_band(lua_State* L) {
 }
 
 /// wag.light.commit(id)
+template<bool D3D>
 int l_light_commit(lua_State* L) {
     const char* id = luaL_checkstring(L, 1);
     std::string err;
-    if (!engine_of(L).renderer().light_commit(id, err)) {
+    if (!engine_of(L).renderer().light_commit_for<D3D>(id, err)) {
         return luaL_error(L, "light.commit 失败：%s", err.c_str());
     }
     return 0;
@@ -5485,11 +5512,14 @@ int l_light_get_space(lua_State* L) {
 /// wag.light.load_shader(dir)
 int l_light_load_shader(lua_State* L) {
     const char* dir = luaL_checkstring(L, 1);
-    std::string err;
-    if (!engine_of(L).renderer().light_load_shader(dir, err)) {
-        return luaL_error(L, "light.load_shader 失败：%s", err.c_str());
+    {
+        std::string err;
+        if (engine_of(L).renderer().light_load_shader(dir, err)) return 0;
+        luaL_where(L, 1);
+        lua_pushfstring(L, "light.load_shader 失败：%s", err.c_str());
+        lua_concat(L, 2);
     }
-    return 0;
+    return lua_error(L);
 }
 
 /// wag.light.stats()
@@ -6014,6 +6044,8 @@ end
     (lua_pushcclosure(L, (&l_draw_get_state), 0), lua_setfield(L, -2, "get_state"));
     (lua_pushcclosure(L, (&l_draw_reset_state), 0), lua_setfield(L, -2, "reset_state"));
 
+    lua_pushcfunction(L, l_draw_backend);
+    lua_setfield(L, -2, "backend");
     lua_pushcclosure(L, (l_draw_load_shader), 0);
     lua_setfield(L, -2, "load_shader");
     lua_pushcclosure(L, (l_draw_unload_shader), 0);
@@ -6036,7 +6068,12 @@ end
     (lua_pushcclosure(L, (&l_light_get_space), 0), lua_setfield(L, -2, "get_space"));
     (lua_pushcclosure(L, (&l_light_load_shader), 0), lua_setfield(L, -2, "load_shader"));
     (lua_pushcclosure(L, (&l_light_band), 0), lua_setfield(L, -2, "band"));
-    (lua_pushcclosure(L, (&l_light_commit), 0), lua_setfield(L, -2, "commit"));
+#if defined(WAG_HAVE_D3D11)
+    lua_pushcfunction(L, eng.renderer().uses_d3d11() ? l_light_commit<true> : l_light_commit<false>);
+#else
+    lua_pushcfunction(L, l_light_commit<false>);
+#endif
+    lua_setfield(L, -2, "commit");
     (lua_pushcclosure(L, (&l_light_stats), 0), lua_setfield(L, -2, "stats"));
     lua_newtable(L);
     (lua_pushcclosure(L, (&l_light_occluders_new), 0), lua_setfield(L, -2, "new"));

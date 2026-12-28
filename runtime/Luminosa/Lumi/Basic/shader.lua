@@ -44,6 +44,12 @@ function M.load(name, path)
     return wag.draw.load_shader(name, path)
 end
 
+--- 显式选择同名的原生着色器，传入不带扩展名的路径。
+function M.load_native(name, stem)
+    local ext = wag.draw.backend() == "d3d11" and ".hlsl" or ".glsl"
+    return M.load(name, stem .. ext)
+end
+
 --- 卸载（帧末生效：本帧已收集的绘制项仍能画完）。
 function M.unload(name)
     wag.draw.unload_shader(name)

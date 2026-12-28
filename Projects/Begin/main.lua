@@ -31,7 +31,7 @@ local SUB_TEXTS = {
 
 function GameInit()
     local root = resolve.luminosa_dir()
-    M.bg = shader.load("splash_bg", ASSET_DIR .. "/shaders/bg.glsl")
+    M.bg = shader.load_native("splash_bg", ASSET_DIR .. "/shaders/bg")
     font.load(TITLE_FONT, ASSET_DIR .. "/SourceHanSansSC-Regular.otf", TITLE_SIZE)
     font.load(SUB_FONT, ASSET_DIR .. "/SourceHanSansSC-Regular.otf", SUB_SIZE)
     M.start_clock = os.clock()

@@ -240,14 +240,21 @@ bool renderer::submit_instances(std::uint64_t image, std::int64_t layer, double 
             }
             region_buffers_.push_back({batch_id, uv_epoch, image, tw, th, first, count, 0, true});
             entry = std::prev(region_buffers_.end());
-            gl_api::gen_buffers(1, &entry->vbo);
-            gl_api::bind_buffer(gl_api::array_buffer, entry->vbo);
-            gl_api::buffer_data(gl_api::array_buffer, count * sizeof(normalized[0]), normalized.data(), GL_STATIC_DRAW);
-            const auto err = gl_api::get_error();
-            if (err != gl_api::no_error) {
-                gl_api::delete_buffers(1, &entry->vbo);
-                region_buffers_.pop_back();
-                fail_internal("instance UV buffer upload: GL error=" + std::to_string(err));
+#if defined(WAG_HAVE_D3D11)
+            if (d3d_) {
+                entry->vbo = d3d_->regions(normalized.data(), count * sizeof(normalized[0]));
+            } else
+#endif
+            {
+                gl_api::gen_buffers(1, &entry->vbo);
+                gl_api::bind_buffer(gl_api::array_buffer, entry->vbo);
+                gl_api::buffer_data(gl_api::array_buffer, count * sizeof(normalized[0]), normalized.data(), GL_STATIC_DRAW);
+                const auto err = gl_api::get_error();
+                if (err != gl_api::no_error) {
+                    gl_api::delete_buffers(1, &entry->vbo);
+                    region_buffers_.pop_back();
+                    fail_internal("instance UV buffer upload: GL error=" + std::to_string(err));
+                }
             }
         }
         entry->used = true;

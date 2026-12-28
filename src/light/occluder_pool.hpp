@@ -94,12 +94,15 @@ public:
         return true;
     }
 
- /// 遍历存活条目（渲染遮蔽图用）。O(容量) 扫描（与容器池第一版同型）。
+ /// 遍历存活条目（渲染遮蔽图用）。保持槽位顺序，收齐后跳过池尾。
     template <typename Fn>
     void for_each_live(Fn&& fn) const {
-        for (std::uint32_t i = 0; i < capacity; ++i) {
-            if (data_[i].alive) {
-                fn(data_[i]);
+        auto remaining = alive_;
+        if (!remaining) return;
+        for (const auto& item : data_) {
+            if (item.alive) {
+                fn(item);
+                if (--remaining == 0) break;
             }
         }
     }

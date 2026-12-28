@@ -872,7 +872,7 @@ private:
 /// 【不确定代码 · 待定】本函数的具体步骤划分
 ///      上面那七步是已定的语义，但"它们各自在 C++ 侧做多少、在脚本侧做多少"
 ///      还没有完全收口。本函数目前只声明形状。
-void boot_sequence(engine& eng);
+void boot_sequence(engine& eng, const char* d3d_present = nullptr);
 
 /// 关闭序列。
 ///

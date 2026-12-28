@@ -300,7 +300,8 @@ public:
  ///
  /// 【注意 · 这里没有"创建成功后上下文怎么取"这件事】
  /// 上下文由 take_gl_context() 单独交出，见下。
-    bool create(double w, double h, const char* title);
+    bool create(double w, double h, const char* title, bool opengl = true);
+    [[nodiscard]] void* native_window() const noexcept { return native_handle_; }
 
  /// 销毁窗口。
  ///

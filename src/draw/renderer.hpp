@@ -31,6 +31,9 @@
 
 #pragma once
 
+#if defined(WAG_HAVE_D3D11)
+#include "draw/d3d11_backend.hpp"
+#endif
 #include "draw/gl_api.hpp"
 #include "draw/instance_positions.hpp"
 #include "light/light.hpp"
@@ -428,6 +431,12 @@ struct vertex_defect {
 
 class renderer {
 public:
+#if defined(WAG_HAVE_D3D11)
+    friend class d3d11_backend;
+    void init_d3d11(void* window, const char* mode);
+    d3d11_backend& d3d11() { return *d3d_; }
+    [[nodiscard]] bool uses_d3d11() const noexcept { return d3d_ != nullptr; }
+#endif
     renderer() = default;
     ~renderer();
 
@@ -456,7 +465,12 @@ public:
     void destroy_context() noexcept;
 
  /// 是否已经拿到上下文。
-    [[nodiscard]] bool has_context() const noexcept { return ctx_.is_valid(); }
+    [[nodiscard]] bool has_context() const noexcept {
+#if defined(WAG_HAVE_D3D11)
+        if (d3d_) return true;
+#endif
+        return ctx_.is_valid();
+    }
 
  /// 当前是否有一张**可用**的 staged 快照（`redraw_last_frame` 的唯一素材）。
  ///
@@ -683,6 +697,8 @@ public:
 
  /// 合成一条带（D3：每带最多一次；光恰合成一次）。
     bool light_commit(const std::string& id, std::string& err);
+    // Lua 在装配时选定特化，光带提交不再判断后端。
+    template<bool D3D> bool light_commit_for(const std::string& id, std::string& err);
 
  /// 这个 layer 是否落在某个已声明的带内。
     [[nodiscard]] bool light_layer_in_band(std::int64_t layer) const;
@@ -699,7 +715,7 @@ public:
  /// 每帧由帧结构传入当前 render；只在作者未显式设置时提供默认值。
     void set_render_space(const space::rect& r) noexcept;
 
- /// 载入光 shader（目录；读 light.vs / light.fs）。失败 ⇒ 返回 false + err。
+ /// 载入光 shader（GL 读 light.vs / light.fs，D3D11 读 light.hlsl）。失败 ⇒ 返回 false + err。
     [[nodiscard]] bool light_load_shader(const std::string& dir, std::string& err);
 
  /// 遮挡者池：建池（同名 ⇒ false）。
@@ -1813,7 +1829,8 @@ private:
 
  /// 临时自检（WAG_INSTANCE_SELFTEST=1）：实例化绘制，验收后删除
     void debug_instance_selftest_();
- /// 把遮挡者池画进半分辨率遮蔽图（RGBA8：R=覆盖，B=透射）。
+    bool collect_occluders_();
+ /// 把遮挡者池画进遮蔽图（RGBA8：R=覆盖，B=透射）。
     void render_occluder_mask_();
  /// 遮蔽图自检：远/近两个重叠遮挡者，近的必须赢。
     void debug_mask_selftest_();
@@ -1826,7 +1843,9 @@ private:
  /// 预算自检：光源数/填充/commit 三个阈值同时触发。
     void debug_budget_selftest_();
 
- /// 光通道：遮蔽图 → 光图 → 加法合成（每帧，end_frame 调用）
+    void count_light_fill_();
+    void pack_lights_();
+ /// 光通道：遮蔽图 → 光图 → 加法合成（commit 或帧末调用）
     void render_light_pass_();
 
  /// 按带的范围，把本带对象（draw_items_ 里 layer 落入范围内的）画进掩码。
@@ -1881,9 +1900,11 @@ private:
 
  /// 拒绝"逻辑坐标绘制 + 自定义着色器"的组合（L3）。
  ///
- /// 【为什么拒绝】draw_image / draw_mesh 的坐标是逻辑坐标，而 shader 模式
+ /// 【为什么拒绝】draw_image 的坐标是逻辑坐标，而 shader 模式
  /// 把顶点当整帧像素；两者同时出现会静默画错，而不是报错。
     void reject_shader_state_(const char* what) const;
+    void collect_shader_mesh_(const vertex* verts, std::size_t count, std::int64_t layer,
+                              double z, gl_api::uint_t texture);
 
  /// 图片句柄 → (纹理, 像素宽, 像素高)。
  ///
@@ -1898,6 +1919,8 @@ private:
     [[nodiscard]] bool create_image_array_texture_(
         std::uint32_t width, std::uint32_t height, std::uint32_t layers,
         gl_api::uint_t& texture);
+    static std::pair<std::uint32_t, std::uint32_t>
+    image_array_page_extent(std::uint32_t width, std::uint32_t height) noexcept;
     using array_moves = std::vector<std::pair<std::size_t, std::uint32_t>>;
     [[nodiscard]] bool grow_image_array_page_(std::size_t page_index, std::uint32_t replacing,
                                              array_moves& moved);
@@ -2123,6 +2146,9 @@ private:
     bool queued_image_overlaps_(std::uint64_t handle, int x, int y, int w, int h);
     void clear_draw_items_();
     std::uint8_t collect_stage_ = 0;       ///< 当前收集阶段（set_collect_stage 写入）
+#if defined(WAG_HAVE_D3D11)
+    std::unique_ptr<d3d11_backend> d3d_;
+#endif
 };
 
 } // namespace wag::draw

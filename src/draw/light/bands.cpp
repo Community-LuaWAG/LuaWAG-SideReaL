@@ -63,6 +63,14 @@ bool renderer::light_band_declare(const std::string& id, std::int64_t from,
 }
 
 bool renderer::light_commit(const std::string& id, std::string& err) {
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_) return light_commit_for<true>(id, err);
+#endif
+    return light_commit_for<false>(id, err);
+}
+
+template<bool D3D>
+bool renderer::light_commit_for(const std::string& id, std::string& err) {
     const auto it = std::find_if(bands_.begin(), bands_.end(),
         [&](const band_def& band) { return band.id == id; });
     if (it == bands_.end()) {
@@ -104,7 +112,7 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
     }
     band_mask_active_ = false;
     // 先把本带之前收集的场景几何发射出去（commit 是"带边界"）。
-    sort_and_emit_draws_(has_self_only ? &*it : nullptr);
+    if constexpr (!D3D) sort_and_emit_draws_(has_self_only ? &*it : nullptr);
     const std::uint32_t n = static_cast<std::uint32_t>(selected.size());
     if (n > 256 && !warned_light_count_) {
         warned_light_count_ = true;
@@ -116,12 +124,21 @@ bool renderer::light_commit(const std::string& id, std::string& err) {
         frame_lights_max_ = n;
     }
     lights_.swap(selected);
-    render_light_pass_(); // 内部会清空 lights_
+#if defined(WAG_HAVE_D3D11)
+    if constexpr (D3D) d3d_->commit(has_self_only, it->from, it->to);
+    else
+#endif
+        render_light_pass_();
     band_mask_active_ = false;
     lights_.swap(selected);
     finish_cpu();
     return true;
 }
+
+template bool renderer::light_commit_for<false>(const std::string&, std::string&);
+#if defined(WAG_HAVE_D3D11)
+template bool renderer::light_commit_for<true>(const std::string&, std::string&);
+#endif
 
 bool renderer::light_layer_in_band(std::int64_t layer) const {
     if (bands_.empty()) {
@@ -172,8 +189,7 @@ renderer::light_stats_snapshot renderer::take_light_stats() noexcept {
 //  【为什么要它】self_only 的光只照"本带自己的对象"；
 //    光 shader 采样一张 RGBA8 掩码，r=覆盖。
 //  有 self_only 光的 commit 在发射颜色前画掩码，与颜色复用本段位置流和投影。
-//  ⚠️ 带掩码目前仍按 render 空间生成；自定义 light space 与 render 不同时，
-//     self_only 的带掩码会与 light.fs 的采样空间不一致。0.1.1 先保留此限制。
+//  带掩码始终按 render 空间生成，光着色器通过 band_space 采样。
 // =============================================================================
 
 #if defined(WAG_HAVE_SDL3)

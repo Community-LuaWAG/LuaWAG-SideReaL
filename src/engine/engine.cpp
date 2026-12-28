@@ -196,6 +196,9 @@ bool SDLCALL expose_watch(void* userdata, SDL_Event* event) {
  // 【路径已收窄】拖拽/缩放走上面那条（补跑整帧）；这里只剩"非拖拽的普通暴露"，
  // 而且**必须先有快照**。
     rend.redraw_last_frame(fw, fh);
+#if defined(WAG_HAVE_D3D11)
+    if (rend.uses_d3d11()) return false;
+#endif
     win.present();
     return false;
 }
@@ -907,6 +910,9 @@ bool engine::commit_reload_scripts() {
 
  // RNG 与绘制粘性状态重置。
     rng().reset();
+#if defined(WAG_HAVE_D3D11)
+    if (renderer().uses_d3d11()) fonts().shutdown();
+#endif
     renderer().reset_for_reload();
 
  // 关旧状态。destroy() 负责 unref 分派器并把 Lua 引用一起释放。
@@ -1106,7 +1112,7 @@ bool initialize_script_runtime(engine& eng) {
 // 启动序列
 // =============================================================================
 
-void boot_sequence(engine& eng) {
+void boot_sequence(engine& eng, const char* d3d_present) {
 #if defined(WAG_HAVE_SDL3)
  // 步骤 -1：平台子系统初始化。它要先于窗口创建 —— 而且它初始化的是视频
  // 之外的子系统（定时器、事件），那些不属于窗口。
@@ -1156,7 +1162,7 @@ void boot_sequence(engine& eng) {
     constexpr double kDefaultWindowW = 1920.0;
     constexpr double kDefaultWindowH = 1080.0;
 
-    if (!eng.window().create(kDefaultWindowW, kDefaultWindowH, "LuaWAG")) {
+    if (!eng.window().create(kDefaultWindowW, kDefaultWindowH, "LuaWAG", !d3d_present)) {
  // ⚠️【这里的报错文案要分档，否则它会自相矛盾】
  // 无依赖档（`WAG_NO_EXTERNAL_DEPS=ON`，默认）下 `window::create()` 走空实现、
  // **必然返回 false**（它的注释写着"未接线"）⇒ 于是本档**永远跑不到帧循环**。
@@ -1194,6 +1200,11 @@ void boot_sequence(engine& eng) {
     log::record("boot", "输入事件已接线（窗口 → input）");
 
  // 步骤 1：从窗口取出图形上下文，交给渲染器独占。
+#if defined(WAG_HAVE_D3D11)
+    if (d3d_present) {
+        eng.renderer().init_d3d11(eng.window().native_window(), d3d_present);
+    } else
+#endif
     {
         auto ctx = eng.window().take_gl_context();
         if (!ctx.has_value() || !eng.renderer().adopt_context(*ctx)) {
